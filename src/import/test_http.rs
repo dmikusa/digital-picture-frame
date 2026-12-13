@@ -26,14 +26,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http_fork::{Header, Response, Server, StatusCode};
 
+/// Request headers captured by [`TestServer`]. `tiny_http_fork::Headers` has no
+/// iterator in 0.12.18, so the test server probes a fixed set of names.
+const REQUEST_HEADERS: &[&str] = &["Authorization", "Content-Type", "Accept"];
+
 /// A request captured by [`TestServer`].
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
     pub method: String,
     pub url: String,
     pub body: String,
-    /// Every request header as `(name, value)`. Header names keep the case the
-    /// client sent; look them up with [`RecordedRequest::header`].
+    /// Captured request headers as `(name, value)`, limited to
+    /// [`REQUEST_HEADERS`]. Header names keep the case the client sent; look
+    /// them up with [`RecordedRequest::header`].
     pub headers: Vec<(String, String)>,
 }
 
@@ -107,23 +112,25 @@ impl TestServer {
         let handle = std::thread::spawn(move || {
             while !thread_shutdown.load(Ordering::Relaxed) {
                 match server.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some(mut request)) => {
+                    Ok(Ok(Some(mut request))) => {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
+                        // `tiny_http_fork::Headers` exposes lookups but no
+                        // iteration, so record the headers the tests assert on.
+                        let headers = REQUEST_HEADERS
+                            .iter()
+                            .filter_map(|name| {
+                                request
+                                    .headers()
+                                    .get(name)
+                                    .map(|value| ((*name).to_string(), value.as_str().to_string()))
+                            })
+                            .collect();
                         let recorded = RecordedRequest {
                             method: request.method().as_str().to_string(),
                             url: request.url().to_string(),
                             body,
-                            headers: request
-                                .headers()
-                                .iter()
-                                .map(|h| {
-                                    (
-                                        h.field.as_str().as_str().to_string(),
-                                        h.value.as_str().to_string(),
-                                    )
-                                })
-                                .collect(),
+                            headers,
                         };
                         let index = {
                             let mut list = thread_requests.lock().unwrap();
@@ -142,15 +149,15 @@ impl TestServer {
                         let len = reply.body.len();
                         let response = Response::new(
                             StatusCode(reply.status),
-                            headers,
+                            headers.into(),
                             std::io::Cursor::new(reply.body),
                             Some(len),
                             None,
                         );
                         let _ = request.respond(response);
                     }
-                    Ok(None) => {}
-                    Err(_) => break,
+                    Ok(Ok(None)) => {}
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
         });

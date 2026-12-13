@@ -153,12 +153,16 @@ impl AdminServer {
             }
 
             match server.recv_timeout(timeout) {
-                Ok(Some(mut request)) => {
+                Ok(Ok(Some(mut request))) => {
                     let response = self.handle_request(&mut request);
                     let _ = request.respond(response);
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     // Timeout — loop back
+                }
+                Ok(Err(e)) => {
+                    log::error!("Admin server read error: {e}");
+                    break;
                 }
                 Err(e) => {
                     log::error!("Admin server accept error: {e}");
@@ -238,15 +242,13 @@ impl AdminServer {
     }
 
     fn check_auth(&self, request: &Request) -> bool {
-        for header in request.headers() {
-            if header.field.equiv("Authorization") {
-                let val = header.value.as_str();
-                let expected = format!(
-                    "Basic {}",
-                    base64_encode(&format!("{AUTH_USERNAME}:{}", self.password))
-                );
-                return val.trim() == expected;
-            }
+        if let Some(value) = request.headers().get("Authorization") {
+            let val = value.as_str();
+            let expected = format!(
+                "Basic {}",
+                base64_encode(&format!("{AUTH_USERNAME}:{}", self.password))
+            );
+            return val.trim() == expected;
         }
         false
     }
@@ -653,12 +655,8 @@ fn escape_html(input: &str) -> String {
 }
 
 /// Look up a request header (case-insensitive field name).
-fn header_value<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv(name))
-        .map(|h| h.value.as_str())
+fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request.headers().get(name).map(|value| value.as_str())
 }
 
 fn is_form_request(request: &Request) -> bool {
