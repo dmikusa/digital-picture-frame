@@ -17,7 +17,7 @@
 use crate::config::Config;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
 use qrcode::QrCode;
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -141,7 +141,7 @@ fn compute_layout(
 
 /// Generate a random 8-character alphanumeric password.
 pub fn generate_password() -> String {
-    rand::thread_rng()
+    rand::rng()
         .sample_iter(&Alphanumeric)
         .take(8)
         .map(char::from)
