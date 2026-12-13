@@ -61,4 +61,5 @@ jobs:
             .github/workflows/build.yml
             .github/workflows/bump-version.yml
             .github/workflows/ci.yml
+            .github/workflows/renovate.yml
             .github/workflows/sign.yml
