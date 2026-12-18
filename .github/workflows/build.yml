@@ -86,7 +86,7 @@ jobs:
             arch: arm64
 
     runs-on: ${{ matrix.runner }}
-    container: ubuntu:22.04
+    container: ubuntu:26.04
 
     steps:
       - name: Install system dependencies
