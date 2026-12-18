@@ -499,7 +499,8 @@ The release tag and `Cargo.toml` use `X.Y.Z`. Builds use
    Until the public key is pinned, every `photo-frame-update install` fails
    closed.
 3. Configure the repository settings used by the bump workflow:
-   - `RENOVATE_TOKEN` secret with Contents and Pull requests write access.
+   - GitHub App secrets `APP_CLIENT_ID` and `APP_PRIVATE_KEY` with Contents and
+     Pull requests write access.
    - Auto-merge enabled.
    - A `dependencies` label.
 
@@ -509,7 +510,8 @@ Run **Actions → Bump version** with the next `X.Y.Z` version. The workflow:
 
 - validates that the new version is semver and greater than the current one,
 - updates `Cargo.toml` and syncs the root package entry in `Cargo.lock`,
-- pushes `bump-version-X.Y.Z`,
+- creates the `bump-version-X.Y.Z` branch and a signed commit as the GitHub App
+  bot using `peter-evans/create-pull-request` (`sign-commits: true`),
 - opens a PR labeled `dependencies`,
 - enables squash auto-merge.
 
@@ -601,7 +603,7 @@ Automated:
 
 Still manual:
 
-- triggering the version bump workflow and merging the PR,
+- triggering the version bump workflow (the PR auto-merges after checks pass),
 - running the signing workflow and approving the protected environment,
 - reviewing and publishing the draft release,
 - installing on the frame.
