@@ -50,6 +50,8 @@ const STATUS_BODY_SIZE_RATIO: f32 = 0.04;
 const STATUS_BODY_GAP: f32 = 1.5;
 /// Fallback file used by [`render_config_screen`].
 pub(crate) const DEFAULT_CONFIG_SCREEN_PATH: &str = "/tmp/photo-frame-qr.jpg";
+/// Footer text shown below the config screen instructions.
+const CONFIG_SCREEN_FOOTER: &str = "Scan the QR code or open the URL above to configure the device";
 /// File used by [`render_status_screen`]. Distinct from the QR screen so a
 /// stale config screen is never shown as a status screen.
 const DEFAULT_STATUS_SCREEN_PATH: &str = "/tmp/photo-frame-status.jpg";
@@ -383,7 +385,7 @@ pub(crate) fn render_config_screen_to(
     draw_centered(
         &mut img,
         layout.footer_baseline,
-        "Insert USB to configure (remove to cancel)",
+        CONFIG_SCREEN_FOOTER,
         white,
         layout.footer_font_size,
         &font,
@@ -875,7 +877,7 @@ mod tests {
                 format!("Username: {AUTH_USERNAME}"),
                 format!("Password: {PASSWORD}"),
                 format!("Or: http://{MDNS_HOST}:{PORT} (optional)"),
-                "Insert USB to configure (remove to cancel)".to_string(),
+                CONFIG_SCREEN_FOOTER.to_string(),
             ];
             for i in 0..4 {
                 let (expected_top, expected_bottom) =
