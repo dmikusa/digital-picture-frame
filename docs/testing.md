@@ -31,7 +31,8 @@ The suite has three parts:
   drive it over HTTP with `reqwest::blocking`, covering Basic Auth, form and
   JSON requests, redirects, staged-source behavior, sync status, secret
   redaction in API responses, the Finish-time config save (including a failed
-  save that leaves the server running), and finish validation.
+  save that leaves the server running), finish validation, USB source display
+  and counts, and deletion of a removed source's photos on apply.
 
 Remote-source tests use a local mock HTTP server (`src/import/test_http.rs`), so
 they do not need network access or real Dropbox/Google credentials. The

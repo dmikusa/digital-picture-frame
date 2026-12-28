@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Finish{% endblock %}
+{% block finish_active %}active{% endblock %}
+{% block content %}
+<h1>Finish Setup</h1>
+{% if has_changes %}
+<div class="card">
+    <h2>Changes Not Yet Applied</h2>
+    <p>Configuration changes made up to this point are not saved to the device yet. Apply them below to save them permanently and finish setup. If you leave config mode without applying them, your changes will be discarded.</p>
+</div>
+<div class="card">
+    <h2>Changes to Apply</h2>
+    <ul style="padding-left:20px;line-height:1.6">
+    {% for change in changes %}
+        <li><strong>{{ change.verb }}</strong> {{ change.name }} <span class="muted">({{ change.source_type }})</span></li>
+    {% endfor %}
+    </ul>
+    {% if has_removals %}
+    <p class="muted">Removing a source also deletes its locally stored photos when applied.</p>
+    {% endif %}
+</div>
+{% else %}
+<div class="card">
+    <p>There are no pending changes. Changes you make on the Sources tab will appear here and must be applied before they are saved permanently.</p>
+</div>
+{% endif %}
+<div class="card">
+    <h2>Sources After Applying</h2>
+    {% if sources.is_empty() && usb_photo_count == 0 %}
+    <p class="muted">No sources would remain. At least one source is required.</p>
+    {% else %}
+    <ul style="padding-left:20px;line-height:1.6">
+    {% if usb_photo_count > 0 %}
+        <li>USB <span class="muted">(usb, {{ usb_photo_count }} photo(s))</span></li>
+    {% endif %}
+    {% for source in sources %}
+        <li>{{ source.name }} <span class="muted">({{ source.source_type }})</span></li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+</div>
+<div class="card">
+    {% if sources.is_empty() && usb_photo_count == 0 %}
+    <p class="muted" style="margin-bottom:8px">Add at least one source on the Sources tab, or import photos from a USB drive, before finishing setup.</p>
+    {% endif %}
+    <form method="post" action="/api/finish" style="margin-bottom:8px">
+        <button {% if sources.is_empty() && usb_photo_count == 0 %}disabled{% endif %}>{% if has_changes %}Apply Changes{% else %}Finish Setup{% endif %}</button>
+    </form>
+    <form method="post" action="/api/revert">
+        <button class="danger" {% if !has_changes %}disabled{% endif %}>Revert Changes</button>
+    </form>
+</div>
+{% endblock %}

@@ -37,7 +37,7 @@ fn default_control_socket_path() -> PathBuf {
     PathBuf::from("/run/photo-frame/control.sock")
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct RemoteSourceConfig {
     #[serde(rename = "type")]
     pub source_type: String,

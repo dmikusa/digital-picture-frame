@@ -135,7 +135,30 @@ A Google Drive source needs `folder_id` and exactly one authentication method:
 service-account JSON is rejected.
 
 The admin UI validates these rules when the user clicks **Finish**. An empty
-`[[remote_sources]]` list is valid and removes all remote sources.
+`[[remote_sources]]` list is valid when the frame has photos imported from USB
+(the built-in USB source is active). Finishing with no remote sources and no
+USB photos is rejected.
+
+### Source tracking and photo removal
+
+Every photo imported after source tracking was added records its source in the
+CSV index: `usb` for USB drives (and `--import-dir` local imports), or the
+configured remote source name. Existing 3-field index rows remain readable but
+have no tracked source.
+
+The built-in **USB** source appears on the Sources page. It is
+**Active** when at least one `usb` photo is in the index and **Not setup**
+otherwise. The Sources page shows the number of USB photos and, when there are
+none, instructions for adding photos from a USB drive. All USB drives share that
+one source, and USB is not stored in `config.toml`. The name `usb` is reserved
+and cannot be used for a remote source.
+
+Deleting a remote source in the UI is staged like other changes. When the change
+is applied on the **Finish** tab, the frame deletes the local files and index
+rows attributed to the removed source and drops their hashes from the dedup set.
+Its sync cursor is also removed, so re-adding the source later can import the
+photos again. Reverting or leaving config mode without applying keeps all
+photos.
 
 > **Prefer a Dropbox refresh token over a static access token.** Dropbox access
 > tokens expire after a few hours. A static `access_token` that expires stops
@@ -150,7 +173,8 @@ value is either a provider cursor (`dbx:<cursor>` for Dropbox, or
 timestamp in seconds. Dropbox and bearer-auth Drive sources use the provider's
 own cursor; API-key Drive sources keep the timestamp listing, with a 2-second
 overlap so a same-second edit is not missed. A legacy numeric Dropbox cursor
-triggers a full catch-up listing on the next sync.
+triggers a full catch-up listing on the next sync. Cursor entries for removed
+sources are dropped when the scheduler reloads the config.
 
 ## Config mode
 
@@ -194,11 +218,19 @@ URL from the fallback file, or copy it off the frame, to finish setup. The file
 is removed when config mode exits — after **Finish**, on USB removal, on the idle
 timeout, and on shutdown.
 
-The admin session stages changes in memory. **Finish** validates them and
-atomically rewrites `config.toml`; a validation error is reported without
-stopping the server, and a write failure leaves the server running so the user
-can fix the problem and retry. Leaving config mode (USB removal or the
-10-minute idle timeout) discards staged changes without writing anything.
+The admin session stages changes in memory. Source pages show a toast while
+staged changes differ from the saved configuration. The **Finish** tab explains
+that those changes are not applied yet, summarizes additions, updates, and
+removals, and offers **Apply Changes** or **Revert Changes** (which restores the
+saved source list). Applying validates the sources and atomically rewrites
+`config.toml`; at least one active source is required: a configured remote
+source, or the built-in USB source when the index has `usb` photos. Applying a
+source removal also deletes that source's locally stored photos and clears its
+dedup hashes. A validation error is reported without stopping the server, and a
+write failure leaves the server running so the user can fix the problem and
+retry. Leaving config mode (USB removal or the 10-minute idle timeout) discards
+staged changes without writing anything, and Revert restores the saved sources
+without deleting photos.
 
 Leaving config mode sends `RESUME` to the display app. If that write fails (for
 example a broken pipe after the display app closed its control socket), the
@@ -226,6 +258,7 @@ The admin API exposes it at `GET /api/status`, together with the staged sources:
   "configured_sources": ["Family Dropbox"],
   "count": 1,
   "sources": [{"type": "dropbox", "name": "Family Dropbox", "access_token": "***", "check_interval_seconds": 86400}],
+  "usb": {"name": "USB", "active": false, "photo_count": 0},
   "sync": {"sources": {"Family Dropbox": {"last_sync": 123, "last_attempt": 123, "state": "ok", "error": null}}}
 }
 ```

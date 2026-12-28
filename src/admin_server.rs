@@ -106,33 +106,63 @@ struct ConfigSaveTarget {
 // Askama templates — compiled from templates/*.html at build time
 // ---------------------------------------------------------------------------
 
+/// One source-level difference between the saved and staged configuration,
+/// shown on the Finish page before changes are applied.
+struct SourceChange {
+    verb: &'static str,
+    name: String,
+    source_type: String,
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
+    has_changes: bool,
+    usb_photo_count: usize,
 }
 
 #[derive(Template)]
 #[template(path = "sources.html")]
 struct SourcesTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
+    has_changes: bool,
+    usb_photo_count: usize,
 }
 
 #[derive(Template)]
 #[template(path = "add_source.html")]
-struct AddSourceTemplate;
+struct AddSourceTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "dropbox_form.html")]
-struct DropboxFormTemplate;
+struct DropboxFormTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "gdrive_form.html")]
-struct GdriveFormTemplate;
+struct GdriveFormTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "gdrive_service_account_form.html")]
-struct GdriveServiceAccountFormTemplate;
+struct GdriveServiceAccountFormTemplate {
+    has_changes: bool,
+}
+
+#[derive(Template)]
+#[template(path = "finish_setup.html")]
+struct FinishSetupTemplate<'a> {
+    sources: &'a Vec<RemoteSourceConfig>,
+    changes: &'a Vec<SourceChange>,
+    has_changes: bool,
+    usb_photo_count: usize,
+    has_removals: bool,
+}
 
 #[derive(Template)]
 #[template(path = "finish.html")]
@@ -144,7 +174,17 @@ pub struct AdminServer {
     /// Address the HTTP server binds to. Config mode listens on all interfaces;
     /// the local dev harness narrows this to loopback.
     bind_addr: String,
+    /// Sources as they were loaded from the saved config when this session
+    /// started. The Finish page compares staged changes against this snapshot
+    /// and reverting restores it.
+    initial_sources: Vec<RemoteSourceConfig>,
     staged_sources: Arc<Mutex<Vec<RemoteSourceConfig>>>,
+    /// Where the photo index lives, used to report USB photos and delete a
+    /// removed source's photos when changes are applied.
+    photos_dir: Option<PathBuf>,
+    /// Shared dedup set, updated when a removed source's photos are deleted so
+    /// they can be imported again later.
+    dedup_set: Option<Arc<Mutex<HashSet<u64>>>>,
     finished: Arc<AtomicBool>,
     last_request: Arc<Mutex<Instant>>,
     status_path: Option<PathBuf>,
@@ -162,7 +202,10 @@ impl AdminServer {
             port,
             password,
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: staged_sources.clone(),
             staged_sources: Arc::new(Mutex::new(staged_sources)),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: None,
@@ -181,6 +224,20 @@ impl AdminServer {
     /// the status endpoint reports an empty `sync` object.
     pub fn with_status_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.status_path = Some(path.into());
+        self
+    }
+
+    /// Point the admin server at the photo index so it can show USB photo
+    /// counts and remove photos belonging to deleted sources.
+    pub fn with_photos_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.photos_dir = Some(path.into());
+        self
+    }
+
+    /// Share the process-wide dedup set so removing a source's photos also
+    /// drops their hashes and allows those photos to be imported again later.
+    pub fn with_dedup_set(mut self, dedup_set: Arc<Mutex<HashSet<u64>>>) -> Self {
+        self.dedup_set = Some(dedup_set);
         self
     }
 
@@ -213,6 +270,28 @@ impl AdminServer {
 
     pub fn take_sources(&self) -> Vec<RemoteSourceConfig> {
         lock_or_recover(&self.staged_sources).clone()
+    }
+
+    /// Number of local photos currently attributed to the built-in USB source.
+    fn usb_photo_count(&self) -> usize {
+        let Some(photos_dir) = self.photos_dir.as_ref() else {
+            return 0;
+        };
+        match crate::index::count_photos_by_source(photos_dir, crate::index::USB_SOURCE) {
+            Ok(count) => count,
+            Err(e) => {
+                log::warn!(
+                    "Could not count USB photos in {}: {e}",
+                    photos_dir.display()
+                );
+                0
+            }
+        }
+    }
+
+    fn has_pending_changes(&self) -> bool {
+        let staged = lock_or_recover(&self.staged_sources);
+        !config_changes(&self.initial_sources, &staged).is_empty()
     }
 
     pub fn run(&self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
@@ -316,23 +395,55 @@ impl AdminServer {
             }
             (Method::Get, "/api/status") => self.api_status(),
             (Method::Post, "/api/finish") => self.api_finish(request),
+            (Method::Post, "/api/revert") => self.api_revert(request),
 
             // ---- HTML pages ---------------------------------------------------
             (Method::Get, "/") => {
                 // Clone before rendering so a template panic cannot poison the
                 // staged-sources lock or hold it while writing the response.
                 let sources = lock_or_recover(&self.staged_sources).clone();
-                serve_template(&DashboardTemplate { sources: &sources })
+                let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                serve_template(&DashboardTemplate {
+                    sources: &sources,
+                    has_changes,
+                    usb_photo_count: self.usb_photo_count(),
+                })
             }
             (Method::Get, "/sources") => {
                 let sources = lock_or_recover(&self.staged_sources).clone();
-                serve_template(&SourcesTemplate { sources: &sources })
+                let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                serve_template(&SourcesTemplate {
+                    sources: &sources,
+                    has_changes,
+                    usb_photo_count: self.usb_photo_count(),
+                })
             }
-            (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate),
-            (Method::Get, "/sources/dropbox") => serve_template(&DropboxFormTemplate),
-            (Method::Get, "/sources/google-drive") => serve_template(&GdriveFormTemplate),
+            (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
+            (Method::Get, "/sources/dropbox") => serve_template(&DropboxFormTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
+            (Method::Get, "/sources/google-drive") => serve_template(&GdriveFormTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
             (Method::Get, "/sources/google-drive-service-account") => {
-                serve_template(&GdriveServiceAccountFormTemplate)
+                serve_template(&GdriveServiceAccountFormTemplate {
+                    has_changes: self.has_pending_changes(),
+                })
+            }
+            (Method::Get, "/finish") => {
+                let sources = lock_or_recover(&self.staged_sources).clone();
+                let changes = config_changes(&self.initial_sources, &sources);
+                let has_changes = !changes.is_empty();
+                let has_removals = changes.iter().any(|change| change.verb == "Remove");
+                serve_template(&FinishSetupTemplate {
+                    sources: &sources,
+                    changes: &changes,
+                    has_changes,
+                    usb_photo_count: self.usb_photo_count(),
+                    has_removals,
+                })
             }
 
             _ => Response::from_string("Not Found")
@@ -439,10 +550,16 @@ impl AdminServer {
         let names: Vec<_> = sources.iter().map(|s| &s.name).collect();
         let redacted = redact_sources(&sources);
         let sync = self.read_sync_status();
+        let usb_photo_count = self.usb_photo_count();
         let json = serde_json::json!({
             "configured_sources": names,
             "count": sources.len(),
             "sources": redacted,
+            "usb": {
+                "name": "USB",
+                "active": usb_photo_count > 0,
+                "photo_count": usb_photo_count,
+            },
             "sync": sync,
         });
         json_response(200, &json.to_string())
@@ -485,8 +602,9 @@ impl AdminServer {
     fn api_finish(&self, request: &Request) -> Response<Box<dyn std::io::Read + Send>> {
         let html = wants_html(request);
         let sources = lock_or_recover(&self.staged_sources).clone();
+        let usb_photo_count = self.usb_photo_count();
 
-        if let Err(message) = validate_sources(&sources) {
+        if let Err(message) = validate_sources_with_usb(&sources, usb_photo_count > 0) {
             return if html {
                 html_error(400, &message)
             } else {
@@ -498,7 +616,7 @@ impl AdminServer {
         // the server running so the user can fix the problem and retry.
         if let Some(target) = self.save_target.as_ref() {
             let mut config = target.base.clone();
-            config.remote_sources = sources;
+            config.remote_sources = sources.clone();
             if let Err(e) = crate::config::save_config_atomic(&target.path, &config) {
                 let message = format!("Could not save config to {}: {e}", target.path.display());
                 log::error!("{message}");
@@ -511,6 +629,27 @@ impl AdminServer {
             log::info!("Config saved to {}", target.path.display());
         }
 
+        // A source removed from the saved config also loses its locally stored
+        // photos. This happens only when the changes are applied, so Revert
+        // still leaves everything intact.
+        let staged_names: HashSet<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+        let removed_sources: Vec<String> = self
+            .initial_sources
+            .iter()
+            .filter(|source| !staged_names.contains(source.name.as_str()))
+            .map(|source| source.name.clone())
+            .collect();
+        if let Err(e) = self.remove_source_photos(&removed_sources) {
+            let message =
+                format!("Config saved, but photos for a removed source could not be deleted: {e}");
+            log::error!("{message}");
+            return if html {
+                html_error(500, &message)
+            } else {
+                json_error(500, &message)
+            };
+        }
+
         self.finished.store(true, Ordering::Relaxed);
         if html {
             serve_template(&FinishTemplate)
@@ -519,6 +658,39 @@ impl AdminServer {
                 200,
                 r#"{"ok":true,"message":"Config saved. Server shutting down."}"#,
             )
+        }
+    }
+
+    /// Delete the locally stored photos attributed to each removed source.
+    fn remove_source_photos(&self, removed_sources: &[String]) -> io::Result<()> {
+        let Some(photos_dir) = self.photos_dir.as_ref() else {
+            return Ok(());
+        };
+        for name in removed_sources {
+            let removed = match self.dedup_set.as_ref() {
+                Some(dedup_set) => {
+                    crate::import::remove_source_photos(photos_dir, name, dedup_set)?
+                }
+                None => crate::index::remove_photos_by_source(photos_dir, name)?.removed,
+            };
+            log::info!(
+                "Removed {} photo(s) belonging to removed source \"{}\"",
+                removed,
+                name
+            );
+        }
+        Ok(())
+    }
+
+    /// Discard staged changes and restore the sources loaded from the saved
+    /// config when this session began.
+    fn api_revert(&self, request: &Request) -> Response<Box<dyn std::io::Read + Send>> {
+        *lock_or_recover(&self.staged_sources) = self.initial_sources.clone();
+        log::info!("Staged configuration changes reverted");
+        if wants_html(request) {
+            redirect_response("/finish")
+        } else {
+            json_response(200, r#"{"ok":true,"message":"Pending changes reverted."}"#)
         }
     }
 }
@@ -643,18 +815,74 @@ fn redact_sources(sources: &[RemoteSourceConfig]) -> Vec<RemoteSourceConfig> {
     sources.iter().map(redact_source).collect()
 }
 
+/// Summarize how the staged source list differs from the saved configuration.
+/// Order-only differences are ignored because source order has no meaning.
+fn config_changes(
+    initial: &[RemoteSourceConfig],
+    staged: &[RemoteSourceConfig],
+) -> Vec<SourceChange> {
+    let initial_by_name: HashMap<&str, &RemoteSourceConfig> = initial
+        .iter()
+        .map(|source| (source.name.as_str(), source))
+        .collect();
+    let staged_names: HashSet<&str> = staged.iter().map(|source| source.name.as_str()).collect();
+    let mut changes = Vec::new();
+
+    for source in staged {
+        match initial_by_name.get(source.name.as_str()) {
+            None => changes.push(SourceChange {
+                verb: "Add",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            }),
+            Some(previous) if *previous != source => changes.push(SourceChange {
+                verb: "Update",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    for source in initial {
+        if !staged_names.contains(source.name.as_str()) {
+            changes.push(SourceChange {
+                verb: "Remove",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            });
+        }
+    }
+
+    changes
+}
+
 /// Validate the staged source list at "Finish" time.
 ///
-/// An empty list is valid: it means the user removed every source. Sources of
-/// unknown types are accepted (other integrations may use the same schema),
-/// but Dropbox and Google Drive entries must be complete enough to sync.
-fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
+/// At least one active source is required (a configured remote source or the
+/// built-in USB source with at least one photo) so finishing setup cannot leave
+/// the frame with nothing configured. Sources of unknown types are accepted
+/// (other integrations may use the same schema), but Dropbox and Google Drive
+/// entries must be complete enough to sync.
+fn validate_sources_with_usb(
+    sources: &[RemoteSourceConfig],
+    has_usb_photos: bool,
+) -> Result<(), String> {
+    if sources.is_empty() && !has_usb_photos {
+        return Err("Add at least one photo source before applying changes.".into());
+    }
+
     let mut names = HashSet::new();
 
     for (index, source) in sources.iter().enumerate() {
         let name = source.name.trim();
         if name.is_empty() {
             return Err(format!("Source {} has an empty name.", index + 1));
+        }
+        if name.eq_ignore_ascii_case(crate::index::USB_SOURCE) {
+            return Err(format!(
+                "Source name \"{name}\" is reserved for the built-in USB source."
+            ));
         }
         if !names.insert(name) {
             return Err(format!("Source name \"{name}\" is used more than once."));
@@ -679,6 +907,11 @@ fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
+    validate_sources_with_usb(sources, false)
 }
 
 /// Validate the Dropbox portion of a source: it needs exactly one
@@ -999,9 +1232,41 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_allows_empty_list() {
-        // Removing every source is a supported action.
-        assert!(validate_sources(&[]).is_ok());
+    fn test_validate_rejects_empty_list() {
+        let err = validate_sources(&[]).unwrap_err();
+        assert!(err.contains("at least one"), "got: {err}");
+    }
+
+    #[test]
+    fn test_config_changes_summarizes_add_update_remove() {
+        let kept = source("dropbox", "Kept", &[("access_token", "sl.a")], 3600);
+        let removed = source("dropbox", "Removed", &[("access_token", "sl.b")], 3600);
+        let updated_before = source("dropbox", "Updated", &[("access_token", "sl.old")], 3600);
+        let updated_after = source("dropbox", "Updated", &[("access_token", "sl.new")], 3600);
+        let added = source("google_drive", "Added", &[("folder_id", "f1")], 3600);
+
+        let changes = config_changes(
+            &[kept.clone(), removed, updated_before],
+            &[updated_after, kept, added],
+        );
+        let summary: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                (
+                    change.verb,
+                    change.name.as_str(),
+                    change.source_type.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Update", "Updated", "dropbox"),
+                ("Add", "Added", "google_drive"),
+                ("Remove", "Removed", "dropbox"),
+            ]
+        );
     }
 
     #[test]
@@ -1061,6 +1326,21 @@ mod tests {
         let none = source("dropbox", "DB", &[("folder", "/Photos")], 3600);
         let err = validate_sources(&[none]).unwrap_err();
         assert!(err.contains("access token"), "got: {err}");
+    }
+
+    #[test]
+    fn test_validate_allows_empty_remote_list_with_usb_photos() {
+        assert!(validate_sources_with_usb(&[], true).is_ok());
+        assert!(validate_sources_with_usb(&[], false).is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_reserved_usb_source_name() {
+        for name in ["usb", "USB", "Usb"] {
+            let source = source("dropbox", name, &[("access_token", "sl.x")], 3600);
+            let err = validate_sources(&[source]).unwrap_err();
+            assert!(err.contains("reserved"), "name {name}: got {err}");
+        }
     }
 
     #[test]
@@ -1275,7 +1555,10 @@ mod tests {
             port: 0,
             password: String::new(),
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(PathBuf::from("/nonexistent/sync-status.json")),
@@ -1310,7 +1593,10 @@ mod tests {
             port: 0,
             password: String::new(),
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(path),

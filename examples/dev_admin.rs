@@ -27,7 +27,7 @@ use photo_frame_manager::config::{AspectRatioMode, Config};
 use photo_frame_manager::qr::generate_password;
 use std::error::Error;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let dev_dir = std::env::current_dir()?.join("target").join("dev-admin");
@@ -50,10 +50,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     photo_frame_manager::config::save_config_atomic(&config_path, &base)?;
 
+    let (index_path, metadata) = photo_frame_manager::index::init_index(&photos_dir)?;
+    let dedup_set = Arc::new(Mutex::new(photo_frame_manager::index::build_dedup_set(
+        &index_path,
+        &metadata,
+    )?));
+
     let password = generate_password();
     let server = AdminServer::new(password.clone(), base.remote_sources.clone())?
         .with_bind_addr("127.0.0.1")
         .with_status_path(photos_dir.join("sync-status.json"))
+        .with_photos_dir(photos_dir.clone())
+        .with_dedup_set(dedup_set)
         .with_config_save(&config_path, base);
     let port = server.port();
 

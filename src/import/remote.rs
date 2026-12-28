@@ -69,6 +69,9 @@ pub fn run_sync_scheduler(
     let mut config = config;
     let mut cursor_path = config.photos_dir.join("sync-cursors.json");
     let mut cursors: HashMap<String, String> = load_cursors(&cursor_path);
+    if retain_configured_cursors(&mut cursors, &config) {
+        save_cursors(&cursor_path, &cursors);
+    }
     // Unix seconds of the last sync attempt per source. Kept in memory so a
     // failed attempt waits for the next interval instead of retrying every
     // second. The cursor file still only records successful syncs.
@@ -105,6 +108,18 @@ pub fn run_sync_scheduler(
                         cursors = load_cursors(&cursor_path);
                     }
                     config = new_config;
+                    // Drop state for removed sources. In particular, clearing
+                    // their cursor means a source that is later re-added
+                    // re-syncs the photos deleted when it was removed.
+                    if retain_configured_cursors(&mut cursors, &config) {
+                        save_cursors(&cursor_path, &cursors);
+                    }
+                    let configured_names: HashSet<&str> = config
+                        .remote_sources
+                        .iter()
+                        .map(|source| source.name.as_str())
+                        .collect();
+                    last_attempts.retain(|name, _| configured_names.contains(name.as_str()));
                     // Pick up added sources and drop removed ones right away.
                     status.retain_configured(&config);
                     status.refresh_last_sync(&cursors);
@@ -331,13 +346,13 @@ fn sync_source(
         "dropbox" => {
             let mut src = crate::import::dropbox::DropboxSource::connect(&source.params)?;
             let (photos, new_cursor) = src.list_changes(cursor)?;
-            download_and_import(&mut src, &photos, config, dedup_set)?;
+            download_and_import(&mut src, &photos, config, dedup_set, &source.name)?;
             cursors.insert(source.name.clone(), new_cursor);
         }
         "google_drive" => {
             let mut src = crate::import::gdrive::GoogleDriveSource::connect(&source.params)?;
             let (photos, new_cursor) = src.list_changes(cursor)?;
-            download_and_import(&mut src, &photos, config, dedup_set)?;
+            download_and_import(&mut src, &photos, config, dedup_set, &source.name)?;
             cursors.insert(source.name.clone(), new_cursor);
         }
         other => {
@@ -366,6 +381,7 @@ fn download_and_import(
     photos: &[RemotePhoto],
     config: &Config,
     dedup_set: &Arc<Mutex<HashSet<u64>>>,
+    source_name: &str,
 ) -> io::Result<()> {
     let tmp_dir = sync_tmp_dir(config);
     // Creating the staging directory can also fail with ENOSPC, so it goes
@@ -411,6 +427,7 @@ fn download_and_import(
             &config.photos_dir,
             dedup_set,
             config,
+            source_name,
         ) {
             Ok(true) => {
                 log::info!(r#"Imported "{}""#, photo.filename);
@@ -646,6 +663,19 @@ impl SyncStatus {
 // Cursor file helpers
 // ---------------------------------------------------------------------------
 
+/// Drop cursor entries for sources no longer present in `config`. Returns
+/// whether anything changed so the caller can persist the pruned map.
+fn retain_configured_cursors(cursors: &mut HashMap<String, String>, config: &Config) -> bool {
+    let configured: HashSet<&str> = config
+        .remote_sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    let before = cursors.len();
+    cursors.retain(|name, _| configured.contains(name.as_str()));
+    cursors.len() != before
+}
+
 fn load_cursors(path: &Path) -> HashMap<String, String> {
     match std::fs::read_to_string(path) {
         Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
@@ -843,7 +873,7 @@ mod tests {
         let mut source = RecordingSource { seen: Vec::new() };
         let photos = vec![photo("foo.jpg"), photo("foo.jpg")];
 
-        download_and_import(&mut source, &photos, &config, &dedup_set).unwrap();
+        download_and_import(&mut source, &photos, &config, &dedup_set, "Test Source").unwrap();
 
         // Both are staged separately but keep the remote name, so the index
         // records "foo.jpg" rather than a prefixed temp name.
@@ -1091,7 +1121,7 @@ mod tests {
         };
         let photos = vec![photo("a.jpg"), photo("b.jpg")];
 
-        let err = download_and_import(&mut source, &photos, &config, &dedup_set)
+        let err = download_and_import(&mut source, &photos, &config, &dedup_set, "Test Source")
             .expect_err("a failed download must be reported");
         assert!(
             err.to_string().contains("2 of 2 download(s) failed"),
@@ -1116,7 +1146,7 @@ mod tests {
 
         // Import failures are tolerated (ImageMagick may not be installed and
         // this payload is not a real image); only downloads decide the result.
-        download_and_import(&mut source, &photos, &config, &dedup_set).unwrap();
+        download_and_import(&mut source, &photos, &config, &dedup_set, "Test Source").unwrap();
 
         let tmp = dir.path().join(".sync-tmp");
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
@@ -1202,7 +1232,14 @@ mod tests {
         let dedup_set = Arc::new(Mutex::new(HashSet::new()));
         let mut source = EnospcOnceSource { failed_once: false };
 
-        download_and_import(&mut source, &[photo("new.jpg")], &config, &dedup_set).unwrap();
+        download_and_import(
+            &mut source,
+            &[photo("new.jpg")],
+            &config,
+            &dedup_set,
+            "Test Source",
+        )
+        .unwrap();
 
         assert!(!photos[0].exists(), "oldest photo should be deleted");
         assert!(!photos[1].exists(), "second oldest photo should be deleted");
@@ -1219,8 +1256,14 @@ mod tests {
         let dedup_set = Arc::new(Mutex::new(HashSet::new()));
         let mut source = AlwaysEnospcSource;
 
-        let err = download_and_import(&mut source, &[photo("a.jpg")], &config, &dedup_set)
-            .expect_err("an unfixable ENOSPC must be reported");
+        let err = download_and_import(
+            &mut source,
+            &[photo("a.jpg")],
+            &config,
+            &dedup_set,
+            "Test Source",
+        )
+        .expect_err("an unfixable ENOSPC must be reported");
         assert!(err.to_string().contains("download(s) failed"), "{err}");
     }
 
@@ -1235,8 +1278,14 @@ mod tests {
             list: Vec::new(),
         };
 
-        let err = download_and_import(&mut source, &[photo("a.jpg")], &config, &dedup_set)
-            .expect_err("a non-ENOSPC failure must be reported");
+        let err = download_and_import(
+            &mut source,
+            &[photo("a.jpg")],
+            &config,
+            &dedup_set,
+            "Test Source",
+        )
+        .expect_err("a non-ENOSPC failure must be reported");
         assert!(
             err.to_string().contains("simulated download failure"),
             "the original error must be preserved: {err}"
@@ -1276,6 +1325,26 @@ mod tests {
             ));
         }
         std::fs::write(path, toml).unwrap();
+    }
+
+    #[test]
+    fn test_retain_configured_cursors_drops_removed_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config_with_sources(dir.path(), &["Keep", "New"]);
+        let mut cursors: HashMap<String, String> = [
+            ("Keep".to_string(), "dbx:a".to_string()),
+            ("Removed".to_string(), "dbx:b".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(retain_configured_cursors(&mut cursors, &config));
+        assert_eq!(cursors.get("Keep"), Some(&"dbx:a".to_string()));
+        assert!(!cursors.contains_key("Removed"));
+        assert!(!retain_configured_cursors(&mut cursors, &config));
+
+        let mut empty = HashMap::new();
+        assert!(!retain_configured_cursors(&mut empty, &config));
     }
 
     #[test]

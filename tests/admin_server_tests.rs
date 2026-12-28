@@ -23,9 +23,10 @@
 
 use photo_frame_manager::admin_server::{AdminServer, MAX_BODY_BYTES};
 use photo_frame_manager::config::{AspectRatioMode, Config, RemoteSourceConfig};
+use photo_frame_manager::index;
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
@@ -85,11 +86,11 @@ impl TestServer {
     }
 
     fn start_with(sources: Vec<RemoteSourceConfig>) -> Self {
-        Self::start_full(sources, None, None)
+        Self::start_full(sources, None, None, None)
     }
 
     fn start_with_status(sources: Vec<RemoteSourceConfig>, status_path: Option<PathBuf>) -> Self {
-        Self::start_full(sources, status_path, None)
+        Self::start_full(sources, status_path, None, None)
     }
 
     fn start_with_config_save(
@@ -97,13 +98,22 @@ impl TestServer {
         path: PathBuf,
         base: Config,
     ) -> Self {
-        Self::start_full(sources, None, Some((path, base)))
+        Self::start_full(sources, None, Some((path, base)), None)
+    }
+
+    fn start_with_library(
+        sources: Vec<RemoteSourceConfig>,
+        photos_dir: PathBuf,
+        dedup_set: Arc<Mutex<HashSet<u64>>>,
+    ) -> Self {
+        Self::start_full(sources, None, None, Some((photos_dir, dedup_set)))
     }
 
     fn start_full(
         sources: Vec<RemoteSourceConfig>,
         status_path: Option<PathBuf>,
         save_target: Option<(PathBuf, Config)>,
+        library: Option<(PathBuf, Arc<Mutex<HashSet<u64>>>)>,
     ) -> Self {
         let lock = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut server =
@@ -113,6 +123,9 @@ impl TestServer {
         }
         if let Some((path, base)) = save_target {
             server = server.with_config_save(path, base);
+        }
+        if let Some((photos_dir, dedup_set)) = library {
+            server = server.with_photos_dir(photos_dir).with_dedup_set(dedup_set);
         }
         let server = Arc::new(server);
         let port = server.port();
@@ -453,7 +466,11 @@ fn delete_api_still_returns_json_and_removes_source() {
 
 #[test]
 fn finish_via_form_returns_html_and_sets_finished() {
-    let s = TestServer::start();
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Valid Dropbox",
+        &[("access_token", "sl.good")],
+    )]);
 
     let response = s.post_empty_form("/api/finish");
 
@@ -466,7 +483,11 @@ fn finish_via_form_returns_html_and_sets_finished() {
 
 #[test]
 fn finish_via_json_returns_json() {
-    let s = TestServer::start();
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Valid Dropbox",
+        &[("access_token", "sl.good")],
+    )]);
 
     let response = s.post_json("/api/finish", "{}");
 
@@ -767,10 +788,22 @@ fn home_page_with_no_sources_shows_welcome_guidance() {
         !page.contains("0 source(s) configured"),
         "home page must not show a zero-source count: {page}"
     );
+    assert!(
+        !page.contains("Finish Setup"),
+        "home page must not have a Finish Setup button: {page}"
+    );
+    assert!(
+        !page.contains("action=\"/api/finish\""),
+        "home page must not post directly to finish: {page}"
+    );
+    assert!(
+        page.contains("apply them on the Finish tab"),
+        "home page must explain that changes are applied on the Finish tab: {page}"
+    );
 }
 
 #[test]
-fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
+fn navigation_has_home_sources_and_finish_tabs_only() {
     let s = TestServer::start();
 
     let home = s.get("/").text().expect("read home page");
@@ -782,6 +815,13 @@ fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
         !home.contains("href=\"/sources/add\""),
         "home page should not link to the add page: {home}"
     );
+    let home_pos = home.find("href=\"/\"").expect("home nav link");
+    let sources_pos = home.find("href=\"/sources\"").expect("sources nav link");
+    let finish_pos = home.find("href=\"/finish\"").expect("finish nav link");
+    assert!(
+        home_pos < sources_pos && sources_pos < finish_pos,
+        "Finish tab must come after Sources: {home}"
+    );
 
     let sources = s.get("/sources").text().expect("read sources page");
     assert!(
@@ -792,6 +832,232 @@ fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
         sources.contains("<a href=\"/sources/add\" class=\"btn\">+ Add Source</a>"),
         "sources page must keep its + Add Source link: {sources}"
     );
+    assert!(
+        !sources.contains("action=\"/api/finish\""),
+        "sources page must not have its own Finish Setup button: {sources}"
+    );
+}
+
+#[test]
+fn finish_rejects_an_empty_source_list() {
+    let s = TestServer::start();
+
+    let form = s.post_empty_form("/api/finish");
+    assert_eq!(form.status(), 400);
+    assert!(content_type(&form).starts_with("text/html"));
+    let body = form.text().expect("read empty-list error page");
+    assert!(body.contains("at least one"), "error page: {body}");
+    assert!(!s.server.finished());
+
+    let json = s.post_json("/api/finish", "{}");
+    assert_eq!(json.status(), 400);
+    assert!(content_type(&json).starts_with("application/json"));
+    let body = json.text().expect("read empty-list error JSON");
+    assert!(body.contains("at least one"), "error JSON: {body}");
+    assert!(!s.server.finished());
+}
+
+#[test]
+fn finish_tab_starts_with_no_pending_changes() {
+    let s = TestServer::start();
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must not appear before the user changes config: {home}"
+    );
+
+    let response = s.get("/finish");
+    assert_eq!(response.status(), 200);
+    assert!(content_type(&response).starts_with("text/html"));
+    let page = response.text().expect("read finish page");
+    assert!(
+        page.contains("There are no pending changes."),
+        "finish page: {page}"
+    );
+    assert!(
+        page.contains("action=\"/api/finish\""),
+        "finish page must have an apply form: {page}"
+    );
+    assert!(
+        page.contains("action=\"/api/revert\""),
+        "finish page must have a revert form: {page}"
+    );
+    assert!(
+        page.contains("class=\"active\">Finish</a>"),
+        "Finish nav tab must be active: {page}"
+    );
+}
+
+#[test]
+fn staging_changes_shows_toast_and_finish_summary() {
+    let s = TestServer::start();
+
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[
+            ("name", "My Dropbox"),
+            ("access_token", "sl.x"),
+            ("check_interval_seconds", "3600"),
+        ],
+    );
+    assert_eq!(save.status(), 303);
+
+    for path in ["/", "/sources"] {
+        let page = s.get(path).text().expect("read page with toast");
+        assert!(
+            page.contains("class=\"toast\""),
+            "{path} must show the pending-changes toast: {page}"
+        );
+        assert!(
+            page.contains("not saved yet"),
+            "{path} toast must say changes are not saved yet: {page}"
+        );
+    }
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("Changes Not Yet Applied"),
+        "finish page must explain changes are not applied: {page}"
+    );
+    assert!(
+        page.contains("<strong>Add</strong> My Dropbox"),
+        "finish page must summarize the addition: {page}"
+    );
+    assert!(
+        page.contains("Apply Changes"),
+        "finish page must offer Apply Changes: {page}"
+    );
+    assert!(
+        page.contains("Revert Changes"),
+        "finish page must offer Revert Changes: {page}"
+    );
+
+    // Removing the only staged source returns to the saved state, so the
+    // pending indicator goes away again.
+    let delete = s.post_empty_form("/api/sources/My%20Dropbox");
+    assert_eq!(delete.status(), 303);
+    let home = s.get("/").text().expect("read home page after delete");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must clear when changes return to the saved state: {home}"
+    );
+    let page = s
+        .get("/finish")
+        .text()
+        .expect("read finish page after delete");
+    assert!(
+        page.contains("There are no pending changes."),
+        "finish page should have no changes after delete: {page}"
+    );
+}
+
+#[test]
+fn finish_page_summarizes_updates_and_removals() {
+    let s = TestServer::start_with(vec![
+        staged_source("dropbox", "Keep", &[("access_token", "sl.old")]),
+        staged_source("dropbox", "Remove Me", &[("access_token", "sl.x")]),
+    ]);
+
+    let update = s.post_form(
+        "/api/sources/dropbox",
+        &[
+            ("name", "Keep"),
+            ("access_token", "sl.new"),
+            ("check_interval_seconds", "7200"),
+        ],
+    );
+    assert_eq!(update.status(), 303);
+    let delete = s.post_empty_form("/api/sources/Remove%20Me");
+    assert_eq!(delete.status(), 303);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("<strong>Update</strong> Keep"),
+        "finish page must summarize the update: {page}"
+    );
+    assert!(
+        page.contains("<strong>Remove</strong> Remove Me"),
+        "finish page must summarize the removal: {page}"
+    );
+    assert!(
+        page.contains("Sources After Applying"),
+        "finish page must show the resulting sources: {page}"
+    );
+    assert!(
+        !page.contains("<li>Remove Me"),
+        "removed source must not appear in the resulting source list: {page}"
+    );
+}
+
+#[test]
+fn revert_restores_saved_sources_and_clears_pending_changes() {
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Saved",
+        &[("access_token", "sl.saved")],
+    )]);
+
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[("name", "Added"), ("access_token", "sl.added")],
+    );
+    assert_eq!(save.status(), 303);
+    assert_eq!(s.server.take_sources().len(), 2);
+
+    let revert = s.post_empty_form("/api/revert");
+    assert_eq!(revert.status(), 303);
+    assert_eq!(location(&revert), "/finish");
+
+    let sources = s.server.take_sources();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name, "Saved");
+    let home = s.get("/").text().expect("read home page after revert");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must clear after revert: {home}"
+    );
+
+    // The JSON API can revert too.
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[("name", "Added Again"), ("access_token", "sl.added")],
+    );
+    assert_eq!(save.status(), 303);
+    let revert = s.post_json("/api/revert", "{}");
+    assert_eq!(revert.status(), 200);
+    assert!(content_type(&revert).starts_with("application/json"));
+    assert_eq!(s.server.take_sources().len(), 1);
+}
+
+#[test]
+fn finish_page_blocks_applying_when_all_sources_are_removed() {
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Only Source",
+        &[("access_token", "sl.x")],
+    )]);
+
+    let delete = s.post_empty_form("/api/sources/Only%20Source");
+    assert_eq!(delete.status(), 303);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("No sources would remain"),
+        "finish page must warn that no sources remain: {page}"
+    );
+    assert!(
+        page.contains("Add at least one source"),
+        "finish page must explain how to fix it: {page}"
+    );
+    assert!(
+        page.contains("<button disabled>Apply Changes</button>"),
+        "Apply Changes must be disabled with no sources: {page}"
+    );
+
+    let finish = s.post_empty_form("/api/finish");
+    assert_eq!(finish.status(), 400);
+    assert!(!s.server.finished());
 }
 
 #[test]
@@ -1328,4 +1594,254 @@ fn unauthenticated_requests_are_rejected() {
         s.server.take_sources().is_empty(),
         "unauthenticated request must not stage a source"
     );
+}
+
+/// Create placeholder photo files and index records with explicit sources.
+fn write_photo_index(photos_dir: &std::path::Path, entries: &[(&str, u64, &str)]) -> Vec<PathBuf> {
+    std::fs::create_dir_all(photos_dir).unwrap();
+    let meta = index::IndexMetadata {
+        start_line: 0,
+        valid_count: 0,
+    };
+    let mut writer = index::IndexWriter::open(photos_dir, meta).unwrap();
+    let mut paths = Vec::new();
+    for (seq, (name, hash, source)) in entries.iter().enumerate() {
+        let path = photos_dir.join(format!("{seq:05}_{name}"));
+        std::fs::write(&path, b"photo").unwrap();
+        writer
+            .append(&path.to_string_lossy(), name, *hash, source)
+            .unwrap();
+        writer.sync_metadata().unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+#[test]
+fn usb_source_always_appears_and_shows_instructions_when_empty() {
+    let s = TestServer::start();
+
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("<h2>USB</h2>"),
+        "sources must show USB: {page}"
+    );
+    assert!(page.contains("Type: USB"), "sources must label USB: {page}");
+    assert!(
+        page.contains("Not setup"),
+        "sources must mark USB not setup when empty: {page}"
+    );
+    assert!(
+        page.contains("0 photo(s) imported from USB"),
+        "sources must show the USB photo count: {page}"
+    );
+    assert!(
+        page.contains("insert a USB drive"),
+        "sources must explain how to add USB photos: {page}"
+    );
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("<h2>USB</h2>"),
+        "home page must not repeat the USB section: {home}"
+    );
+
+    let status: serde_json::Value =
+        serde_json::from_str(&s.get("/api/status").text().expect("read status"))
+            .expect("valid status JSON");
+    assert_eq!(status["usb"]["active"], false);
+    assert_eq!(status["usb"]["photo_count"], 0);
+}
+
+#[test]
+fn usb_source_shows_photo_count_when_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    write_photo_index(
+        &photos_dir,
+        &[
+            ("one.jpg", 1, index::USB_SOURCE),
+            ("two.jpg", 2, "My Dropbox"),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([1, 2])));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("Active"),
+        "sources must mark an active USB source: {page}"
+    );
+    assert!(
+        page.contains("1 photo(s) imported from USB"),
+        "sources must show the USB photo count: {page}"
+    );
+    assert!(
+        !page.contains("Not setup"),
+        "sources must not mark an active USB source not setup: {page}"
+    );
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("<h2>USB</h2>"),
+        "home page must not repeat the USB section: {home}"
+    );
+
+    let status: serde_json::Value =
+        serde_json::from_str(&s.get("/api/status").text().expect("read status"))
+            .expect("valid status JSON");
+    assert_eq!(status["usb"]["active"], true);
+    assert_eq!(status["usb"]["photo_count"], 1);
+}
+
+#[test]
+fn usb_only_frame_can_finish_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    write_photo_index(&photos_dir, &[("from-usb.jpg", 7, index::USB_SOURCE)]);
+    let dedup = Arc::new(Mutex::new(HashSet::from([7])));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("Sources After Applying"),
+        "finish page lists active sources: {page}"
+    );
+    assert!(
+        page.contains("USB"),
+        "finish page must list the active USB source: {page}"
+    );
+    assert!(
+        !page.contains("No sources would remain"),
+        "an active USB source counts as a source: {page}"
+    );
+    assert!(
+        !page.contains("disabled>Finish Setup"),
+        "Finish Setup must be enabled when USB photos exist: {page}"
+    );
+
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 200);
+    assert!(s.server.finished());
+}
+
+#[test]
+fn finishing_rejects_empty_remote_sources_when_usb_is_not_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    std::fs::create_dir_all(&photos_dir).unwrap();
+    let dedup = Arc::new(Mutex::new(HashSet::new()));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(page.contains("No sources would remain"), "{page}");
+    assert!(
+        page.contains("<button disabled>Finish Setup</button>"),
+        "Finish Setup must be disabled with no active sources: {page}"
+    );
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 400);
+    assert!(!s.server.finished());
+}
+
+#[test]
+fn applying_a_removed_source_deletes_only_its_photos() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    let paths = write_photo_index(
+        &photos_dir,
+        &[
+            ("usb.jpg", 11, index::USB_SOURCE),
+            ("dropbox.jpg", 22, "Dropbox"),
+            ("keep.jpg", 33, "Keep"),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([11, 22, 33])));
+    let s = TestServer::start_with_library(
+        vec![
+            staged_source("dropbox", "Dropbox", &[("access_token", "sl.x")]),
+            staged_source("dropbox", "Keep", &[("access_token", "sl.y")]),
+        ],
+        photos_dir.clone(),
+        dedup.clone(),
+    );
+
+    // Deleting a source only stages the change; local photos stay until Apply.
+    let delete = s.post_empty_form("/api/sources/Dropbox");
+    assert_eq!(delete.status(), 303);
+    assert!(
+        paths[1].exists(),
+        "staged deletion must not remove photos yet"
+    );
+    let finish_page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        finish_page.contains("deletes its locally stored photos"),
+        "finish page must warn about photo deletion: {finish_page}"
+    );
+
+    // Reverting leaves the source and its photos intact.
+    let revert = s.post_empty_form("/api/revert");
+    assert_eq!(revert.status(), 303);
+    assert!(paths[1].exists());
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Dropbox").unwrap(),
+        1
+    );
+
+    // Apply the deletion: only Dropbox photos and hashes disappear.
+    let delete = s.post_empty_form("/api/sources/Dropbox");
+    assert_eq!(delete.status(), 303);
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 200);
+    assert!(s.server.finished());
+
+    assert!(paths[0].exists(), "USB photo must be kept");
+    assert!(!paths[1].exists(), "removed source photo must be deleted");
+    assert!(paths[2].exists(), "remaining source photo must be kept");
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, index::USB_SOURCE).unwrap(),
+        1
+    );
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Dropbox").unwrap(),
+        0
+    );
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Keep").unwrap(),
+        1
+    );
+    let dedup = dedup.lock().unwrap();
+    assert!(!dedup.contains(&22), "removed photo hash must be dropped");
+    assert!(dedup.contains(&11));
+    assert!(dedup.contains(&33));
+}
+
+#[test]
+fn removing_all_remote_sources_keeps_usb_photos_and_allows_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    let paths = write_photo_index(
+        &photos_dir,
+        &[
+            ("drop.jpg", 42, "Dropbox"),
+            ("usb.jpg", 43, index::USB_SOURCE),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([42, 43])));
+    let s = TestServer::start_with_library(
+        vec![staged_source(
+            "dropbox",
+            "Dropbox",
+            &[("access_token", "sl.x")],
+        )],
+        photos_dir.clone(),
+        dedup.clone(),
+    );
+
+    assert_eq!(s.post_empty_form("/api/sources/Dropbox").status(), 303);
+    assert_eq!(s.post_empty_form("/api/finish").status(), 200);
+    assert!(!paths[0].exists());
+    assert!(paths[1].exists());
+    assert!(!dedup.lock().unwrap().contains(&42));
+    assert!(dedup.lock().unwrap().contains(&43));
 }
