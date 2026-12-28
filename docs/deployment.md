@@ -44,7 +44,7 @@ Put your SDcard into the device & boot it now.
 These are first-time only steps you need to run to setup the device.
 
 1. Login as `root`. The default login is root/dietpi. Dietpi will display that in case it changes in the future.
-2. As the warning message says, first thing you need to do is to run `tune2fs -j $G_ROOTFS_DEV`. This is something that the resize script would do, but we've opted not to do.
+2. As the warning message says, first thing you need to do is to run `/sbin/tune2fs -j $G_ROOTFS_DEV`. This is something that the resize script would do, but we've opted not to do.
 3. Run `dietpi-config` to configure the device.
   1. Change the password. Security Options -> User passwords
   2. Change the hostname. Network Options -> Misc
@@ -72,6 +72,8 @@ Lastly, run `sudo blkid` to get the block id for the new partition. Run `nano /e
 UUID=<uuid> /var/lib/photo-frame/photos ext4 noatime,lazytime 0 2
 ```
 
+Then reload systemd with `systemctl daemon-reload`.
+
 ### Enable USB auto-mount
 
 The Photo Frame Manager watches `/media` for new directories. It does this to auto import files from the attached USB drive.
@@ -88,11 +90,10 @@ Fetch the latest version of the [Photo Frame software](https://github.com/dmikus
 
 ```bash
 sudo apt update
-sudo apt install -y imagemagick avahi-daemon
-sudo dpkg -i photo-frame_x.y.z_amd64.deb
+sudo apt install ./photo-frame_0.3.0-031a6b5_arm64.deb
 ```
 
-This installs imagemagick which the tool uses for some photo conversion tasks & the Photo Frame software itself. The software installs a few the Photo Frame Manager and Photo Frame Display services.
+This installs imagemagick which the tool uses for some photo conversion tasks, libraries the C code uses to interact with the display, and the Photo Frame software itself. The Photo Frame software is broken into two parts: the manager (Rust) and the display service (C).
 
 ### Load Some Photos!
 
