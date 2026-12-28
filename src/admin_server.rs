@@ -155,6 +155,12 @@ struct GdriveServiceAccountFormTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "google_photos_form.html")]
+struct GooglePhotosFormTemplate {
+    has_changes: bool,
+}
+
+#[derive(Template)]
 #[template(path = "finish_setup.html")]
 struct FinishSetupTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
@@ -379,6 +385,9 @@ impl AdminServer {
             (Method::Post, "/api/sources/google-drive") => {
                 self.api_save_source(request, "google_drive")
             }
+            (Method::Post, "/api/sources/google-photos") => {
+                self.api_save_source(request, "google_photos")
+            }
             (Method::Delete, p) if p.starts_with("/api/sources/") => {
                 let name = decode_path_segment(&p["/api/sources/".len()..]);
                 self.api_delete_source(&name)
@@ -432,6 +441,9 @@ impl AdminServer {
                     has_changes: self.has_pending_changes(),
                 })
             }
+            (Method::Get, "/sources/google-photos") => serve_template(&GooglePhotosFormTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
             (Method::Get, "/finish") => {
                 let sources = lock_or_recover(&self.staged_sources).clone();
                 let changes = config_changes(&self.initial_sources, &sources);
@@ -506,10 +518,19 @@ impl AdminServer {
             .filter(|(k, _)| k != "name" && k != "check_interval_seconds")
             .collect();
 
-        // Catch a truncated or malformed service-account key at save time so
-        // the user sees the problem on the form instead of at Finish.
+        // Catch a truncated or malformed service-account key, or an invalid
+        // share link, at save time so the user sees the problem on the form
+        // instead of at Finish.
         if source_type == "google_drive" {
             if let Err(message) = validate_gdrive_params(&clean_params) {
+                return if form {
+                    html_error(400, &message)
+                } else {
+                    json_error(400, &message)
+                };
+            }
+        } else if source_type == "google_photos" {
+            if let Err(message) = validate_gphotos_params(&clean_params) {
                 return if form {
                     html_error(400, &message)
                 } else {
@@ -902,6 +923,10 @@ fn validate_sources_with_usb(
                 validate_gdrive_params(&source.params)
                     .map_err(|message| format!("\"{name}\": {message}"))?;
             }
+            "google_photos" => {
+                validate_gphotos_params(&source.params)
+                    .map_err(|message| format!("\"{name}\": {message}"))?;
+            }
             _ => {}
         }
     }
@@ -999,6 +1024,14 @@ fn validate_gdrive_params(params: &HashMap<String, String>) -> Result<(), String
     }
 
     Ok(())
+}
+
+/// Validate the Google Photos portion of a source: a public album share link
+/// is required. The link is parsed for shape only; it is resolved on sync.
+fn validate_gphotos_params(params: &HashMap<String, String>) -> Result<(), String> {
+    let share_url = param(params, "share_url")
+        .ok_or_else(|| "Google Photos share link is required.".to_string())?;
+    crate::import::google_photos::validate_share_url(share_url)
 }
 
 fn escape_html(input: &str) -> String {
@@ -1475,6 +1508,30 @@ mod tests {
         );
         let err = validate_sources(&[two_methods]).unwrap_err();
         assert!(err.contains("exactly one"), "got: {err}");
+    }
+
+    #[test]
+    fn test_validate_google_photos() {
+        let valid = source(
+            "google_photos",
+            "GP",
+            &[("share_url", "https://photos.app.goo.gl/RRmoy7iwoJUxorei7")],
+            3600,
+        );
+        assert!(validate_sources(&[valid]).is_ok());
+
+        let missing = source("google_photos", "GP", &[], 3600);
+        let err = validate_sources(&[missing]).unwrap_err();
+        assert!(err.contains("share link"), "got: {err}");
+
+        let invalid = source(
+            "google_photos",
+            "GP",
+            &[("share_url", "https://example.com/not-a-share-link")],
+            3600,
+        );
+        let err = validate_sources(&[invalid]).unwrap_err();
+        assert!(err.contains("photos.google.com"), "got: {err}");
     }
 
     #[test]

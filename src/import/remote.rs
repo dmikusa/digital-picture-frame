@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A single remote photo discovered during a sync check.
+#[derive(Debug, Clone)]
 pub struct RemotePhoto {
     pub remote_id: String,
     pub filename: String,
@@ -43,6 +44,13 @@ pub trait RemotePhotoSource: Send {
 
     /// Download a remote photo to the given local path.
     fn download(&mut self, remote_id: &str, dest: &Path) -> io::Result<()>;
+
+    /// Optional original filename learned during the last download (for
+    /// instance from a `Content-Disposition` header). When present, the
+    /// staged file is renamed before import so the index records the real name.
+    fn take_download_filename(&mut self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +363,13 @@ fn sync_source(
             download_and_import(&mut src, &photos, config, dedup_set, &source.name)?;
             cursors.insert(source.name.clone(), new_cursor);
         }
+        "google_photos" => {
+            let mut src =
+                crate::import::google_photos::GooglePhotosSource::connect(&source.params)?;
+            let (photos, new_cursor) = src.list_changes(cursor)?;
+            download_and_import(&mut src, &photos, config, dedup_set, &source.name)?;
+            cursors.insert(source.name.clone(), new_cursor);
+        }
         other => {
             log::warn!(
                 r#"Unknown source type "{}" for "{}" — skipping"#,
@@ -421,6 +436,8 @@ fn download_and_import(
             continue;
         }
 
+        let dest = adopt_download_filename(src, dest);
+
         match import_single_photo(
             &dest,
             &config.photos_dir,
@@ -452,6 +469,31 @@ fn download_and_import(
             photos.len(),
             failed.join("; ")
         )))
+    }
+}
+
+/// Rename a staged download to the filename its source learned (for example
+/// from `Content-Disposition`), keeping the existing path when there is no
+/// override or the rename fails.
+fn adopt_download_filename(src: &mut dyn RemotePhotoSource, dest: PathBuf) -> PathBuf {
+    let Some(name) = src.take_download_filename() else {
+        return dest;
+    };
+    let renamed = dest.with_file_name(safe_filename(&name));
+    if renamed == dest {
+        return dest;
+    }
+    match std::fs::rename(&dest, &renamed) {
+        Ok(()) => renamed,
+        Err(e) => {
+            log::warn!(
+                "Could not rename downloaded file {} to {}: {}",
+                dest.display(),
+                renamed.display(),
+                e
+            );
+            dest
+        }
     }
 }
 
@@ -863,6 +905,60 @@ mod tests {
             );
             std::fs::write(dest, b"fake image bytes")
         }
+    }
+
+    struct RenameSource {
+        filename: Option<String>,
+    }
+
+    impl RemotePhotoSource for RenameSource {
+        fn connect(_config: &HashMap<String, String>) -> io::Result<Self> {
+            Ok(RenameSource { filename: None })
+        }
+
+        fn list_changes(
+            &mut self,
+            _cursor: Option<&str>,
+        ) -> io::Result<(Vec<RemotePhoto>, String)> {
+            Ok((Vec::new(), "1".to_string()))
+        }
+
+        fn download(&mut self, _remote_id: &str, dest: &Path) -> io::Result<()> {
+            std::fs::write(dest, b"bytes")
+        }
+
+        fn take_download_filename(&mut self) -> Option<String> {
+            self.filename.take()
+        }
+    }
+
+    #[test]
+    fn test_adopt_download_filename_renames_safe_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = temp_path(dir.path(), "placeholder.jpg", 0);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"bytes").unwrap();
+
+        let mut source = RenameSource {
+            filename: Some("../../IMG_2423.jpeg".to_string()),
+        };
+        let adopted = adopt_download_filename(&mut source, staged);
+
+        assert_eq!(adopted, dir.path().join("0").join("IMG_2423.jpeg"));
+        assert!(adopted.exists());
+        assert_eq!(std::fs::read(&adopted).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn test_adopt_download_filename_keeps_staged_name_without_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = temp_path(dir.path(), "placeholder.jpg", 0);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"bytes").unwrap();
+
+        let mut source = RenameSource { filename: None };
+        let adopted = adopt_download_filename(&mut source, staged.clone());
+        assert_eq!(adopted, staged);
     }
 
     #[test]

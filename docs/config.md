@@ -110,11 +110,20 @@ name = "Private Drive"
 folder_id = "1abc123..."
 service_account_json = '''{"type":"service_account","client_email":"photo-frame@your-project.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n","token_uri":"https://oauth2.googleapis.com/token"}'''
 check_interval_seconds = 86400
+
+# Public Google Photos album. Requires only a share link, no sign-in or API key.
+# Short links (photos.app.goo.gl/...) and full links (photos.google.com/share/...)
+# are accepted. Videos are skipped.
+[[remote_sources]]
+type = "google_photos"
+name = "Family Album"
+share_url = "https://photos.app.goo.gl/RRmoy7iwoJUxorei7"
+check_interval_seconds = 86400
 ```
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `type` | Yes | `"dropbox"`, `"google_drive"`, or another supported integration |
+| `type` | Yes | `"dropbox"`, `"google_drive"`, `"google_photos"`, or another supported integration |
 | `name` | Yes | Unique, non-empty label used in the UI and cursor file |
 | `check_interval_seconds` | No | Seconds between sync checks. Default `86400`; must be greater than 0 |
 | `access_token` | Dropbox | Static Dropbox API access token. Use this **or** the refresh-token triple, not both |
@@ -124,6 +133,7 @@ check_interval_seconds = 86400
 | `api_key` | Google Drive | Key for a publicly shared folder |
 | `service_account_json` | Google Drive (private) | Full service-account JSON key, as a TOML literal string. See [google-drive-setup.md](google-drive-setup.md) |
 | `client_id`, `client_secret`, `refresh_token` | Google Drive (private) | Complete OAuth refresh-token credential set. There is no admin UI flow for creating these; the service-account method is recommended |
+| `share_url` | Google Photos | Public album share link. Accepts `photos.app.goo.gl/...` short links or `photos.google.com/share/...` full links. No authentication is used |
 
 A Dropbox source needs exactly one authentication method: a static
 `access_token`, or the full `refresh_token` + `app_key` + `app_secret` set.
@@ -133,6 +143,12 @@ A Google Drive source needs `folder_id` and exactly one authentication method:
 `api_key`, `service_account_json`, or the full `refresh_token` + `client_id` +
 `client_secret` triple. Mixing methods, a partial OAuth triple, or malformed
 service-account JSON is rejected.
+
+A Google Photos source needs a public album `share_url`. Google Photos public
+albums have no unauthenticated official API, so the manager reads the public
+album page and follows pagination through Google's own internal album endpoint.
+It skips videos and may need updating if Google changes that page format.
+Private albums are not supported; share the album publicly instead.
 
 The admin UI validates these rules when the user clicks **Finish**. An empty
 `[[remote_sources]]` list is valid when the frame has photos imported from USB
@@ -168,13 +184,16 @@ photos.
 ### Sync cursors
 
 The manager keeps a per-source cursor in `<photos_dir>/sync-cursors.json`. A
-value is either a provider cursor (`dbx:<cursor>` for Dropbox, or
-`gdrive:<pageToken>` for a bearer-auth Google Drive source) or a legacy Unix
+value is either a provider cursor (`dbx:<cursor>` for Dropbox,
+`gdrive:<pageToken>` for a bearer-auth Google Drive source, or
+`gphotos:<id-hashes>` for a Google Photos public album) or a legacy Unix
 timestamp in seconds. Dropbox and bearer-auth Drive sources use the provider's
-own cursor; API-key Drive sources keep the timestamp listing, with a 2-second
-overlap so a same-second edit is not missed. A legacy numeric Dropbox cursor
-triggers a full catch-up listing on the next sync. Cursor entries for removed
-sources are dropped when the scheduler reloads the config.
+own cursor; Google Photos has no delta endpoint, so it stores compact hashes of
+the album's photo IDs and re-lists pages on each sync while only downloading new
+IDs. API-key Drive sources keep the timestamp listing, with a 2-second overlap
+so a same-second edit is not missed. A legacy numeric Dropbox cursor triggers a
+full catch-up listing on the next sync. Cursor entries for removed sources are
+dropped when the scheduler reloads the config.
 
 ## Config mode
 

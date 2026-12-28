@@ -97,8 +97,8 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
   from the sync status, and their cursor entries are removed when the config is
   reloaded so a later re-add syncs its photos again.
 - Cursors are stored in `{photos_dir}/sync-cursors.json`, keyed by source name.
-  A value is a provider cursor (`dbx:<cursor>` or `gdrive:<pageToken>`) or a
-  legacy Unix timestamp in seconds.
+  A value is a provider cursor (`dbx:<cursor>`, `gdrive:<pageToken>`, or
+  `gphotos:<id-hashes>`) or a legacy Unix timestamp in seconds.
 - Per-source status is written to `{photos_dir}/sync-status.json` after every
   attempt (see `docs/config.md`). `last_sync` records the time a sync completed
   successfully, is reloaded at startup so it survives a restart, and is the
@@ -157,6 +157,28 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
   also fetches the first token, so a bad key fails immediately with a hint to
   share the folder with the service account email as Viewer.
 
+**Google Photos** (`type = "google_photos"`)
+- Requires a public album `share_url` and no authentication. Accepts short
+  links (`https://photos.app.goo.gl/...`) and full share links
+  (`https://photos.google.com/share/<id>?key=...`). Short links are resolved
+  with a minimal User-Agent HEAD request to the full album URL.
+- Fetches the public album HTML and parses the embedded `ds:1` JSON data for
+  the first page of up to 300 items. Photo entries provide an ID and a base
+  `https://lh3.googleusercontent.com/pw/...` URL. Entries whose metadata has
+  the `76647426` key are videos and are skipped.
+- Follows further pages with the internal `snAcKc` batchexecute RPC using the
+  cursor in `ds:1` data (`data[2]`), capped at 1000 pages. Items are deduped
+  by ID and the request uses the album's `f.sid` and build label from the page.
+- Cursors are stored as `gphotos:<sorted-hash,...>`: compact hashes of photo
+  IDs currently in the album. Because the album listing has no delta endpoint,
+  every sync walks the album pages but only returns photos whose ID is not in
+  the cursor, avoiding repeat downloads. Empty albums reset the cursor.
+- Downloads use `<base_url>=d`, which returns the original image, streaming to
+  disk. The original filename is read from `Content-Disposition` and adopted
+  for the staged file before import; `{photo_id}.jpg` is the fallback.
+- `connect()` validates the link shape and resolves short links. A malformed or
+  unsupported share URL is rejected in the admin UI before Finish.
+
 #### Downloads and failure handling
 
 - All HTTP is blocking `reqwest` with native TLS and a 120-second total request
@@ -167,7 +189,9 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
 - Downloads stream into `{photos_dir}/.sync-tmp/<item-index>/<safe-name>` so a
   large batch does not consume RAM and same-named files cannot collide. The
   directory is hidden and outside the index. It is cleared before each batch and
-  temporary files are removed after each photo.
+  temporary files are removed after each photo. If a source learns the original
+  filename during download (`Content-Disposition` for Google Photos), the staged
+  file is safely renamed to it before import.
 - A download failure is reported and **the cursor is not advanced**, because a
   cursor promises everything up to that point was handled. The batch retries on
   the next interval.
@@ -175,7 +199,8 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
   skipped; they do not pin the cursor forever.
 - Duplicate photos are skipped by the shared dedup set.
 - Imported photos are attributed to their source in the index: the remote source
-  name for Dropbox/Google Drive, or `usb` for USB and local-directory imports.
+  name for Dropbox/Google Drive/Google Photos, or `usb` for USB and
+  local-directory imports.
 
 #### First sync
 
@@ -298,6 +323,8 @@ idle timeout) and on shutdown.
   (`access_token`, `api_key`, `refresh_token`, `client_id`, `client_secret`,
   `app_key`, `app_secret`, `service_account_json`) as `"***"`. Staging,
   validation, and the saved config keep the real values.
+- Google Photos sources require a valid public `share_url`; the admin UI
+  rejects missing or unrecognized album links at save and Finish time.
 
 Routes:
 
@@ -309,10 +336,12 @@ Routes:
 | `/sources/dropbox` | GET | Dropbox form |
 | `/sources/google-drive` | GET | Public Google Drive form |
 | `/sources/google-drive-service-account` | GET | Service-account form and instructions |
+| `/sources/google-photos` | GET | Google Photos public-album form |
 | `/finish` | GET | Pending-change summary with apply and revert actions |
 | `/api/sources` | GET | Staged sources as JSON (credentials redacted) |
 | `/api/sources/dropbox` | POST | Stage a Dropbox source |
 | `/api/sources/google-drive` | POST | Stage a Google Drive source |
+| `/api/sources/google-photos` | POST | Stage a Google Photos source |
 | `/api/sources/<name>` | DELETE / POST | Remove a staged source |
 | `/api/status` | GET | Staged sources, USB photo count/status, plus `sync-status.json` (credentials redacted) |
 | `/api/revert` | POST | Restore staged sources to the saved list |
@@ -474,17 +503,22 @@ so process startup cost is acceptable.
 ### 2.8 Remote Sync — Provider Cursors with a Timestamp Fallback
 
 **Decision:** Each source uses the provider's own cursor when it can: Dropbox's
-opaque `files/list_folder` cursor (`dbx:<cursor>`) and the Drive Changes API page
-token (`gdrive:<pageToken>`) for bearer-auth Google sources. Cursors are
-prefixed so a stored value can be told apart from a legacy Unix-timestamp
-cursor. API-key Google sources keep the timestamp listing, with a 2-second
-overlap. Pagination is followed within one check and capped at 1000 pages.
+opaque `files/list_folder` cursor (`dbx:<cursor>`), the Drive Changes API page
+token (`gdrive:<pageToken>`) for bearer-auth Google sources, and a compact set
+of seen photo ID hashes (`gphotos:<hashes>`) for Google Photos public albums.
+Cursors are prefixed so a stored value can be told apart from a legacy
+Unix-timestamp cursor. API-key Google sources keep the timestamp listing, with a
+2-second overlap. Pagination is followed within one check and capped at 1000
+pages.
 
 **Why:** Provider cursors express exactly what changed since the last sync and
-avoid re-scanning a large folder, which the timestamp filter could not do. A
-timestamp remains the fallback for API-key sources and legacy cursors because it
-needs no extra API surface, and the overlap covers a same-second edit. The cap
-protects against a server that never clears `has_more`.
+avoid re-scanning a large folder, which the timestamp filter could not do.
+Google Photos public albums have no delta endpoint, so the source keeps a bounded
+set of ID hashes to skip re-downloading already-seen items while still scanning
+every page for newly added photos. A timestamp remains the fallback for API-key
+sources and legacy cursors because it needs no extra API surface, and the
+overlap covers a same-second edit. The cap protects against a server that never
+clears `has_more`.
 
 ### 2.9 Cursor Advances Only on Complete Download Batches
 
@@ -588,7 +622,8 @@ indefinitely. The display app already tolerates disconnects.
 - **Photos:** `photos_dir/YYYY/MM/DD/DDDDD_<original_name>.jpg`, where `DDDDD` is
   the CSV line index and the date comes from the source file's mtime (UTC).
 - **Sync cursors:** `photos_dir/sync-cursors.json`,
-  `{source_name: "dbx:<cursor>" | "gdrive:<pageToken>" | "unix_seconds"}`.
+  `{source_name: "dbx:<cursor>" | "gdrive:<pageToken>" | "gphotos:<hashes>" |
+  "unix_seconds"}`.
 - **Sync status:** `photos_dir/sync-status.json`,
   `{"sources": {name: {last_sync, last_attempt, state, error}}}`. `last_sync` is
   the last successful sync completion time and is reloaded at startup.
@@ -637,10 +672,14 @@ segments), `askama` (templates), `serde_urlencoded`/`form_urlencoded` (forms).
   `drive.file`, which cannot read an existing folder of photos.
 - **Google Drive lists one folder level.** Subfolders are not traversed; Dropbox
   sync is recursive.
-- **Opaque cursors rely on the status file for scheduling.** Dropbox and
-  bearer-auth Google Drive cursors carry no timestamp, so their last successful
-  sync time comes from `sync-status.json`; deleting that file makes those
-  sources look never-synced and sync immediately. API-key Google Drive sources
+- **Google Photos support uses an unofficial public-album interface.** It reads
+  the public album page and an internal `snAcKc` batchexecute endpoint, so a
+  Google markup change can break syncing. Only public albums are supported,
+  private albums need OAuth, and videos are skipped.
+- **Opaque cursors rely on the status file for scheduling.** Dropbox,
+  bearer-auth Google Drive, and Google Photos cursors carry no timestamp, so
+  their last successful sync time comes from `sync-status.json`; deleting that
+  file makes those sources look never-synced and sync immediately. API-key Google Drive sources
   still use a timestamp cursor, where a file modified in the same second as the
   cursor (or with clock skew) is covered by the 2-second overlap but may be
   re-listed. Unknown source types are skipped by the scheduler.
