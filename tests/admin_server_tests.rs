@@ -21,11 +21,13 @@
 //! serialized with a process-wide mutex to keep them deterministic. The server
 //! is stopped with its `Arc<AtomicBool>` shutdown flag.
 
-use photo_frame_manager::admin_server::AdminServer;
+use photo_frame_manager::admin_server::{AdminServer, MAX_BODY_BYTES};
 use photo_frame_manager::config::{AspectRatioMode, Config, RemoteSourceConfig};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +38,8 @@ static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
 const USERNAME: &str = "photo-frame";
 const PASSWORD: &str = "testpass";
+// base64("photo-frame:testpass"), used by the raw-socket tests.
+const BASIC_AUTH: &str = "Basic cGhvdG8tZnJhbWU6dGVzdHBhc3M=";
 
 struct TestServer {
     port: u16,
@@ -217,6 +221,22 @@ fn content_type(response: &Response) -> String {
         .to_str()
         .expect("Content-Type should be ASCII")
         .to_string()
+}
+
+/// Send raw bytes, half-close the write side, and return the raw response.
+fn raw_exchange(port: u16, request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect raw client");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream.write_all(request).expect("write raw request");
+    stream.flush().expect("flush raw request");
+    stream.shutdown(Shutdown::Write).expect("half-close client");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .expect("read raw response");
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 #[test]
@@ -979,9 +999,6 @@ fn oauth_callback_route_is_gone_and_requires_auth() {
 
 #[test]
 fn client_read_errors_do_not_stop_the_admin_server() {
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpStream};
-
     let s = TestServer::start();
 
     // Send an incomplete HTTP request and half-close. tiny_http's per-client
@@ -1026,6 +1043,262 @@ fn client_read_errors_do_not_stop_the_admin_server() {
     assert!(
         page.contains("Sources"),
         "server should still serve pages: {page}"
+    );
+}
+
+#[test]
+fn oversized_request_body_returns_413_without_staging() {
+    let s = TestServer::start();
+    let oversized = "x".repeat(MAX_BODY_BYTES + 1);
+
+    let json = s
+        .client
+        .post(s.url("/api/sources/dropbox"))
+        .basic_auth(USERNAME, Some(PASSWORD))
+        .header("Content-Type", "application/json")
+        .body(oversized.clone())
+        .send()
+        .expect("oversized JSON POST");
+    assert_eq!(json.status(), 413);
+    assert!(
+        content_type(&json).starts_with("application/json"),
+        "API errors must be JSON, got {}",
+        content_type(&json)
+    );
+    let body = json.text().expect("read oversized JSON error");
+    assert!(body.contains("exceeds"), "error JSON: {body}");
+
+    let form = s
+        .client
+        .post(s.url("/api/sources/dropbox"))
+        .basic_auth(USERNAME, Some(PASSWORD))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("name=Big&access_token={oversized}"))
+        .send()
+        .expect("oversized form POST");
+    assert_eq!(form.status(), 413);
+    assert!(
+        content_type(&form).starts_with("text/html"),
+        "form errors must be HTML, got {}",
+        content_type(&form)
+    );
+
+    assert!(
+        s.server.take_sources().is_empty(),
+        "oversized bodies must not stage a source"
+    );
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(
+        !s.handle.as_ref().expect("server handle").is_finished(),
+        "an oversized body must not stop the admin server"
+    );
+}
+
+#[test]
+fn invalid_utf8_body_returns_400_without_staging() {
+    let s = TestServer::start();
+
+    let response = s
+        .client
+        .post(s.url("/api/sources/dropbox"))
+        .basic_auth(USERNAME, Some(PASSWORD))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(vec![b'n', b'a', b'm', b'e', b'=', 0xff, 0xfe])
+        .send()
+        .expect("invalid UTF-8 form POST");
+
+    assert_eq!(response.status(), 400);
+    assert!(
+        content_type(&response).starts_with("text/html"),
+        "form errors must be HTML, got {}",
+        content_type(&response)
+    );
+    let body = response.text().expect("read invalid UTF-8 error");
+    assert!(body.contains("UTF-8"), "error page: {body}");
+    assert!(
+        s.server.take_sources().is_empty(),
+        "an invalid UTF-8 body must not stage a source"
+    );
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(!s.handle.as_ref().expect("server handle").is_finished());
+}
+
+#[test]
+fn malformed_json_body_returns_400_without_staging() {
+    let s = TestServer::start();
+
+    let response = s.post_json(
+        "/api/sources/dropbox",
+        r#"{"name":"Broken","access_token":"#,
+    );
+
+    assert_eq!(response.status(), 400);
+    assert!(
+        content_type(&response).starts_with("application/json"),
+        "API errors must be JSON, got {}",
+        content_type(&response)
+    );
+    let body = response.text().expect("read malformed JSON error");
+    assert!(body.contains("Invalid form data"), "error JSON: {body}");
+    assert!(s.server.take_sources().is_empty());
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(!s.handle.as_ref().expect("server handle").is_finished());
+}
+
+#[test]
+fn invalid_content_length_returns_400_without_staging() {
+    let s = TestServer::start();
+    let request = format!(
+        "POST /api/sources/dropbox HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: {auth}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: not-a-number\r\n\
+         Connection: close\r\n\
+         \r\n\
+         name=bad&access_token=sl.x",
+        port = s.port,
+        auth = BASIC_AUTH
+    );
+    let response = raw_exchange(s.port, request.as_bytes());
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected 400 for invalid Content-Length: {response}"
+    );
+    assert!(s.server.take_sources().is_empty());
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(!s.handle.as_ref().expect("server handle").is_finished());
+}
+
+#[test]
+fn truncated_body_returns_400_without_staging() {
+    let s = TestServer::start();
+
+    // Content-Length > 1024 makes tiny_http stream from the socket rather than
+    // buffering the body up front. Send only a prefix, then half-close. Before
+    // the fix this prefix parsed as a valid form and staged a tokenless source.
+    let request = format!(
+        "POST /api/sources/dropbox HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: {auth}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: 1025\r\n\
+         Connection: close\r\n\
+         \r\n\
+         name=truncated&access_token=sl.x",
+        port = s.port,
+        auth = BASIC_AUTH
+    );
+    let response = raw_exchange(s.port, request.as_bytes());
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected 400 for truncated body: {response}"
+    );
+    assert!(
+        s.server.take_sources().is_empty(),
+        "a truncated body must not stage a source"
+    );
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(
+        !s.handle.as_ref().expect("server handle").is_finished(),
+        "a truncated body must not stop the admin server"
+    );
+}
+
+#[test]
+fn chunked_request_body_is_rejected_without_staging() {
+    let s = TestServer::start();
+
+    let request = format!(
+        "POST /api/sources/dropbox HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: {auth}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\
+         \r\n\
+         0\r\n\r\n",
+        port = s.port,
+        auth = BASIC_AUTH
+    );
+    let response = raw_exchange(s.port, request.as_bytes());
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected 400 for unsupported chunked body: {response}"
+    );
+    assert!(
+        s.server.take_sources().is_empty(),
+        "a chunked body must not stage a source"
+    );
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(!s.handle.as_ref().expect("server handle").is_finished());
+}
+
+#[test]
+fn malformed_url_percent_encoding_does_not_stop_the_server() {
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Keep Me",
+        &[("access_token", "sl.x")],
+    )]);
+
+    let request = format!(
+        "DELETE /api/sources/%ZZ%FF%2 HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: {auth}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        port = s.port,
+        auth = BASIC_AUTH
+    );
+    let response = raw_exchange(s.port, request.as_bytes());
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "malformed percent encoding should still get a response: {response}"
+    );
+    assert_eq!(
+        s.server.take_sources().len(),
+        1,
+        "malformed path encoding must not delete an unrelated source"
+    );
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(
+        !s.handle.as_ref().expect("server handle").is_finished(),
+        "malformed URL encoding must not stop the admin server"
+    );
+}
+
+#[test]
+fn client_disconnects_before_reading_response_do_not_stop_the_server() {
+    let s = TestServer::start();
+    let request = format!(
+        "GET /api/status HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: {auth}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        port = s.port,
+        auth = BASIC_AUTH
+    );
+
+    for _ in 0..10 {
+        let mut stream = TcpStream::connect(("127.0.0.1", s.port)).expect("connect raw client");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write raw request");
+        stream.flush().expect("flush raw request");
+        // Drop without reading the response.
+        drop(stream);
+    }
+
+    assert_eq!(s.get("/api/status").status(), 200);
+    assert!(
+        !s.handle.as_ref().expect("server handle").is_finished(),
+        "clients closing before reading responses must not stop the admin server"
     );
 }
 

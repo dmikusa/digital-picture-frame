@@ -16,12 +16,15 @@
 
 use crate::config::{Config, RemoteSourceConfig};
 use askama::Template;
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::fmt;
+use std::io::{self, Read};
 use std::net::TcpListener;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tiny_http_fork::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -32,6 +35,65 @@ pub const SYNC_STATUS_FILE: &str = "sync-status.json";
 /// Basic-auth username for the config-mode admin server. Shown on the setup
 /// screen and written to the fallback credentials file.
 pub const AUTH_USERNAME: &str = "photo-frame";
+
+/// Maximum accepted request body size. Admin forms and service-account keys
+/// are only a few KB; this bounds the memory and time a client can consume
+/// without rejecting legitimate setup requests.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Lock a mutex, recovering the guard if a previous panic poisoned it. The
+/// admin server must keep serving after an unexpected handler panic.
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        log::error!("Admin server lock was poisoned; recovering");
+        poisoned.into_inner()
+    })
+}
+
+/// Extract a printable message from a panic payload.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/// A client error while reading or decoding a request body.
+#[derive(Debug)]
+enum RequestDataError {
+    TooLarge,
+    BadRequest(String),
+}
+
+impl RequestDataError {
+    fn status_code(&self) -> u16 {
+        match self {
+            Self::TooLarge => 413,
+            Self::BadRequest(_) => 400,
+        }
+    }
+
+    fn client_message(&self) -> String {
+        match self {
+            Self::TooLarge => {
+                format!("Request body exceeds the {MAX_BODY_BYTES} byte limit.")
+            }
+            Self::BadRequest(detail) => format!("Invalid form data: {detail}"),
+        }
+    }
+}
+
+impl fmt::Display for RequestDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "request body exceeds {MAX_BODY_BYTES} bytes"),
+            Self::BadRequest(detail) => write!(f, "{detail}"),
+        }
+    }
+}
 
 /// Where `POST /api/finish` writes the staged sources, and the config the
 /// staged sources are merged into. Without one, `finish` only stops the server.
@@ -134,12 +196,12 @@ impl AdminServer {
     }
 
     pub fn timed_out(&self) -> bool {
-        let last = *self.last_request.lock().unwrap();
+        let last = *lock_or_recover(&self.last_request);
         last.elapsed().as_secs() >= 600
     }
 
     pub fn take_sources(&self) -> Vec<RemoteSourceConfig> {
-        self.staged_sources.lock().unwrap().clone()
+        lock_or_recover(&self.staged_sources).clone()
     }
 
     pub fn run(&self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
@@ -154,8 +216,24 @@ impl AdminServer {
 
             match server.recv_timeout(timeout) {
                 Ok(Ok(Some(mut request))) => {
-                    let response = self.handle_request(&mut request);
-                    let _ = request.respond(response);
+                    // A panic while handling one client request must not kill
+                    // the admin server thread. Convert it into a 500 response
+                    // and keep serving; the locks recover from poisoning.
+                    let response = guarded_handler(|| self.handle_request(&mut request));
+
+                    // tiny_http ignores client disconnect errors while
+                    // writing. Guard against an internal panic in the
+                    // response path escaping the server loop as well.
+                    match catch_unwind(AssertUnwindSafe(|| request.respond(response))) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => log::debug!("Admin server response error: {e}"),
+                        Err(payload) => {
+                            log::error!(
+                                "Admin server panicked while responding: {}",
+                                panic_message(payload.as_ref())
+                            );
+                        }
+                    }
                 }
                 Ok(Ok(None)) => {
                     // Timeout — loop back
@@ -183,7 +261,7 @@ impl AdminServer {
     }
 
     fn handle_request(&self, request: &mut Request) -> Response<Box<dyn std::io::Read + Send>> {
-        *self.last_request.lock().unwrap() = Instant::now();
+        *lock_or_recover(&self.last_request) = Instant::now();
 
         let path = request.url().to_string();
         let method = request.method();
@@ -229,11 +307,13 @@ impl AdminServer {
 
             // ---- HTML pages ---------------------------------------------------
             (Method::Get, "/") => {
-                let sources = self.staged_sources.lock().unwrap();
+                // Clone before rendering so a template panic cannot poison the
+                // staged-sources lock or hold it while writing the response.
+                let sources = lock_or_recover(&self.staged_sources).clone();
                 serve_template(&DashboardTemplate { sources: &sources })
             }
             (Method::Get, "/sources") => {
-                let sources = self.staged_sources.lock().unwrap();
+                let sources = lock_or_recover(&self.staged_sources).clone();
                 serve_template(&SourcesTemplate { sources: &sources })
             }
             (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate),
@@ -264,7 +344,7 @@ impl AdminServer {
     // ---- API handlers --------------------------------------------------------
 
     fn api_list_sources(&self) -> Response<Box<dyn std::io::Read + Send>> {
-        let sources = self.staged_sources.lock().unwrap();
+        let sources = lock_or_recover(&self.staged_sources).clone();
         let redacted = redact_sources(&sources);
         let json = serde_json::to_string(&redacted).unwrap_or_else(|_| "[]".into());
         json_response(200, &json)
@@ -279,11 +359,13 @@ impl AdminServer {
         let params = match parse_params(request) {
             Ok(p) => p,
             Err(e) => {
-                let message = format!("Invalid form data: {e}");
+                let code = e.status_code();
+                let message = e.client_message();
+                log::debug!("Admin server rejected request body: {e}");
                 return if form {
-                    html_error(400, &message)
+                    html_error(code, &message)
                 } else {
-                    json_error(400, &message)
+                    json_error(code, &message)
                 };
             }
         };
@@ -320,7 +402,7 @@ impl AdminServer {
             check_interval_seconds: check_interval,
         };
 
-        let mut sources = self.staged_sources.lock().unwrap();
+        let mut sources = lock_or_recover(&self.staged_sources);
         if let Some(pos) = sources.iter().position(|s| s.name == name) {
             sources[pos] = config;
         } else {
@@ -335,13 +417,13 @@ impl AdminServer {
     }
 
     fn api_delete_source(&self, name: &str) -> Response<Box<dyn std::io::Read + Send>> {
-        let mut sources = self.staged_sources.lock().unwrap();
+        let mut sources = lock_or_recover(&self.staged_sources);
         sources.retain(|s| s.name != name);
         json_response(200, r#"{"ok":true}"#)
     }
 
     fn api_status(&self) -> Response<Box<dyn std::io::Read + Send>> {
-        let sources = self.staged_sources.lock().unwrap();
+        let sources = lock_or_recover(&self.staged_sources).clone();
         let names: Vec<_> = sources.iter().map(|s| &s.name).collect();
         let redacted = redact_sources(&sources);
         let sync = self.read_sync_status();
@@ -390,7 +472,7 @@ impl AdminServer {
 
     fn api_finish(&self, request: &Request) -> Response<Box<dyn std::io::Read + Send>> {
         let html = wants_html(request);
-        let sources = self.staged_sources.lock().unwrap().clone();
+        let sources = lock_or_recover(&self.staged_sources).clone();
 
         if let Err(message) = validate_sources(&sources) {
             return if html {
@@ -432,6 +514,26 @@ impl AdminServer {
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
+
+/// Run a request handler, converting an unexpected panic into a 500 response
+/// so one bad request cannot terminate the admin server thread.
+fn guarded_handler<F>(handler: F) -> Response<Box<dyn std::io::Read + Send>>
+where
+    F: FnOnce() -> Response<Box<dyn std::io::Read + Send>>,
+{
+    match catch_unwind(AssertUnwindSafe(handler)) {
+        Ok(response) => response,
+        Err(payload) => {
+            log::error!(
+                "Admin server handler panicked: {}",
+                panic_message(payload.as_ref())
+            );
+            Response::from_string("Internal Server Error")
+                .with_status_code(StatusCode(500))
+                .boxed()
+        }
+    }
+}
 
 fn json_response(code: u16, body: &str) -> Response<Box<dyn std::io::Read + Send>> {
     Response::from_string(body)
@@ -686,18 +788,18 @@ fn wants_html(request: &Request) -> bool {
 }
 
 /// Parse a request body as JSON or `application/x-www-form-urlencoded`.
-fn parse_params(request: &mut Request) -> Result<HashMap<String, String>, String> {
+fn parse_params(request: &mut Request) -> Result<HashMap<String, String>, RequestDataError> {
     let content_type = header_value(request, "Content-Type")
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body = read_body(request);
+    let body = read_body(request)?;
 
     if content_type.contains("json")
         || (content_type.is_empty() && body.trim_start().starts_with('{'))
     {
-        serde_json::from_str(&body).map_err(|e| e.to_string())
+        serde_json::from_str(&body).map_err(|e| RequestDataError::BadRequest(e.to_string()))
     } else {
-        serde_urlencoded::from_str(&body).map_err(|e| e.to_string())
+        serde_urlencoded::from_str(&body).map_err(|e| RequestDataError::BadRequest(e.to_string()))
     }
 }
 
@@ -726,10 +828,60 @@ fn serve_template<T: Template>(t: &T) -> Response<Box<dyn std::io::Read + Send>>
     }
 }
 
-fn read_body(request: &mut Request) -> String {
-    let mut body = String::new();
-    let _ = request.as_reader().read_to_string(&mut body);
-    body
+/// Read a bounded, sized, UTF-8 request body.
+///
+/// The size check happens before touching tiny_http's body reader so huge
+/// declared bodies are rejected immediately. The read itself is bounded too
+/// so a client that lies about the length (or uses an unknown framing) cannot
+/// make the server allocate without limit. A short body is an error: tiny_http
+/// reports early EOF on a streamed `Content-Length` reader as ordinary EOF,
+/// which would otherwise let a truncated form stage a partial source.
+fn read_body(request: &mut Request) -> Result<String, RequestDataError> {
+    // tiny_http's chunked decoder buffers the chunk-size line before handing
+    // us decoded bytes, so a malicious chunk header could allocate without
+    // bound. No admin form or API client needs chunked uploads.
+    if request.headers().get("Transfer-Encoding").is_some() {
+        return Err(RequestDataError::BadRequest(
+            "Transfer-Encoding is not supported".into(),
+        ));
+    }
+    if header_value(request, "Connection")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"))
+    {
+        return Err(RequestDataError::BadRequest(
+            "Connection upgrades are not supported".into(),
+        ));
+    }
+
+    let declared_length = request.body_length();
+    if header_value(request, "Content-Length").is_some() && declared_length.is_none() {
+        return Err(RequestDataError::BadRequest(
+            "invalid Content-Length header".into(),
+        ));
+    }
+    if declared_length.is_some_and(|length| length > MAX_BODY_BYTES) {
+        return Err(RequestDataError::TooLarge);
+    }
+
+    let mut bytes = Vec::new();
+    let mut reader = request.as_reader().take(MAX_BODY_BYTES as u64 + 1);
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| RequestDataError::BadRequest(format!("could not read request body: {e}")))?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(RequestDataError::TooLarge);
+    }
+    if let Some(expected) = declared_length {
+        if bytes.len() != expected {
+            return Err(RequestDataError::BadRequest(format!(
+                "request body was truncated: expected {expected} bytes, got {}",
+                bytes.len()
+            )));
+        }
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|_| RequestDataError::BadRequest("request body is not valid UTF-8".into()))
 }
 
 fn base64_encode(input: &str) -> String {
@@ -803,6 +955,26 @@ mod tests {
             base64_encode("photo-frame:test"),
             "cGhvdG8tZnJhbWU6dGVzdA=="
         );
+    }
+
+    #[test]
+    fn test_guarded_handler_converts_panic_to_500() {
+        let response = guarded_handler(|| -> Response<Box<dyn std::io::Read + Send>> {
+            panic!("simulated handler panic");
+        });
+        assert_eq!(response.status_code().0, 500);
+    }
+
+    #[test]
+    fn test_lock_or_recover_recovers_from_poison() {
+        let mutex = Mutex::new(vec![1, 2, 3]);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("simulated panic while holding lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_or_recover(&mutex), vec![1, 2, 3]);
     }
 
     #[test]
