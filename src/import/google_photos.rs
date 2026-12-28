@@ -432,19 +432,17 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+#[cfg(not(test))]
+fn is_loopback_host(_host: &str) -> bool {
+    false
+}
+
 fn is_allowed_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    if matches!(
+    matches!(
         host.as_str(),
         "photos.app.goo.gl" | "photos.google.com" | "www.photos.google.com"
-    ) {
-        return true;
-    }
-    #[cfg(test)]
-    if is_loopback_host(&host) {
-        return true;
-    }
-    false
+    ) || is_loopback_host(&host)
 }
 
 /// Extract the `ds:1` album items and next-page cursor from the album HTML.
