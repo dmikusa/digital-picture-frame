@@ -978,6 +978,58 @@ fn oauth_callback_route_is_gone_and_requires_auth() {
 }
 
 #[test]
+fn client_read_errors_do_not_stop_the_admin_server() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    let s = TestServer::start();
+
+    // Send an incomplete HTTP request and half-close. tiny_http's per-client
+    // reader sees EOF before the terminating blank line and reports a
+    // `ReadError::ReadIoError(Unexpected EOF)` to the server loop.
+    let mut stream = TcpStream::connect(("127.0.0.1", s.port)).expect("connect raw client");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .expect("write partial request");
+    stream.flush().expect("flush partial request");
+    stream.shutdown(Shutdown::Write).expect("half-close client");
+
+    // Reading to EOF drains tiny_http's 400 response and waits until its
+    // client task has dropped the connection. That task queues the ReadError
+    // before dropping the socket, so the error is already in the server queue
+    // when this returns.
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .expect("read client error response");
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"),
+        "expected tiny_http to reject the partial request: {}",
+        String::from_utf8_lossy(&response)
+    );
+    drop(stream);
+
+    // The authenticated request is queued after the read error. If the error
+    // killed the server loop, this fails to connect or hangs until timeout.
+    let status = s.get("/api/status");
+    assert_eq!(status.status(), 200);
+
+    // The server thread must still be running for subsequent requests.
+    assert!(
+        !s.handle.as_ref().expect("server handle").is_finished(),
+        "a client read error must not stop the admin server"
+    );
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("Sources"),
+        "server should still serve pages: {page}"
+    );
+}
+
+#[test]
 fn unauthenticated_requests_are_rejected() {
     let s = TestServer::start();
 

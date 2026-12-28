@@ -161,10 +161,18 @@ impl AdminServer {
                     // Timeout — loop back
                 }
                 Ok(Err(e)) => {
-                    log::error!("Admin server read error: {e}");
-                    break;
+                    // Per-client read failures (truncated requests, browser
+                    // disconnects, connection resets) arrive as
+                    // Ok(Err(ReadError)). tiny_http has already closed that
+                    // client; the server is still healthy, so keep serving.
+                    // Debug level keeps normal disconnects out of the tmpfs log.
+                    log::debug!("Admin server client read error: {e}");
                 }
                 Err(e) => {
+                    // An Err from recv_timeout is an internal server/accept
+                    // failure (e.g. the request channel or accept loop broke),
+                    // not a single client's problem, so no more requests can
+                    // be served.
                     log::error!("Admin server accept error: {e}");
                     break;
                 }
