@@ -151,7 +151,10 @@ fn main() {
         std::process::exit(1);
     }
 
-    log::info!("Starting photo-frame-manager");
+    log::info!(
+        "Starting photo-frame-manager version {}",
+        photo_frame_manager::version::current_release_version()
+    );
     log::info!("{}", config);
 
     // Ensure photos directory exists

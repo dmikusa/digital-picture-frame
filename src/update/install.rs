@@ -193,14 +193,6 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
 
     // Policy checks come after integrity checks but before anything is
     // activated. A bad or old bundle must leave the device untouched.
-    let release_dir = paths.release_dir(&manifest.version);
-    if release_dir.exists() {
-        return Err(UpdateError::Unsupported(format!(
-            "release {} already exists in {}",
-            manifest.version,
-            paths.releases_dir().display()
-        )));
-    }
     if manifest.sequence < state.sequence {
         return Err(UpdateError::Unsupported(format!(
             "bundle sequence {} is lower than installed sequence {}; refusing downgrade",
@@ -216,6 +208,20 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
                 min_version, current
             )));
         }
+    }
+
+    let release_dir = paths.release_dir(&manifest.version);
+    if release_dir.exists() {
+        if release_in_use(paths, &state, &manifest.version)? {
+            return Err(UpdateError::Unsupported(format!(
+                "release {} already exists in {}",
+                manifest.version,
+                paths.releases_dir().display()
+            )));
+        }
+        // An unreferenced directory is left over from an earlier failed
+        // attempt. Replace it so the same bundle can be retried.
+        remove_release_dir(paths, &manifest.version)?;
     }
 
     let releases = paths.releases_dir();
@@ -313,6 +319,14 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
                     state.current = Some(previous.to_string());
                     state.pending = None;
                     state.save(&paths.state_file())?;
+                    // The reverted release is unreferenced and unhealthy;
+                    // drop it so the same bundle can be retried cleanly.
+                    if let Err(remove_err) = remove_release_dir(paths, &manifest.version) {
+                        eprintln!(
+                            "warning: failed to remove failed release {}: {}",
+                            manifest.version, remove_err
+                        );
+                    }
                     audit(
                         paths,
                         &AuditRecord {
@@ -348,6 +362,12 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
             state.current = None;
             state.pending = None;
             state.save(&paths.state_file())?;
+            if let Err(remove_err) = remove_release_dir(paths, &manifest.version) {
+                eprintln!(
+                    "warning: failed to remove failed release {}: {}",
+                    manifest.version, remove_err
+                );
+            }
             audit(
                 paths,
                 &AuditRecord {
@@ -367,6 +387,41 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
             )))
         }
     }
+}
+
+/// True when a release directory is referenced by the current symlink or by
+/// state as an active, fallback, or pending release.
+fn release_in_use(paths: &Paths, state: &State, version: &str) -> Result<bool> {
+    if state.current.as_deref() == Some(version)
+        || state.previous.as_deref() == Some(version)
+        || state.last_good.as_deref() == Some(version)
+        || current_version(paths)?.as_deref() == Some(version)
+    {
+        return Ok(true);
+    }
+    if let Some(pending) = &state.pending {
+        if pending.to == version || pending.from.as_deref() == Some(version) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Remove a release directory and flush the releases directory.
+fn remove_release_dir(paths: &Paths, version: &str) -> Result<()> {
+    let path = paths.release_dir(version);
+    match fs::remove_dir_all(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(UpdateError::Io(format!(
+                "failed to remove {}: {}",
+                path.display(),
+                err
+            )))
+        }
+    }
+    sync_dir(&paths.releases_dir())
 }
 
 /// Activate a release by atomically replacing the `current` symlink.
@@ -1589,6 +1644,7 @@ mod tests {
         assert_eq!(state.previous, None);
         assert_eq!(state.sequence, 1);
         assert_eq!(state.pending, None);
+        assert!(!env.paths.release_dir("0.2.1").exists());
         assert!(audit_text(&env).contains("result=rolled_back"));
     }
 
@@ -1600,10 +1656,52 @@ mod tests {
         let err = install_bundle(&env, &key, &bundle, HealthCheck::forced(false)).unwrap_err();
         assert!(matches!(err, UpdateError::Health(_)), "{err:?}");
         assert!(!env.paths.current_link().exists());
+        assert!(!env.paths.release_dir("0.2.1").exists());
         let state = State::load(&env.paths.state_file()).unwrap();
         assert_eq!(state.current, None);
         assert_eq!(state.pending, None);
         assert!(audit_text(&env).contains("result=failed"));
+    }
+
+    #[test]
+    fn test_install_retries_after_unhealthy_rollback() {
+        let env = test_env();
+        let key = test_key("test-2026", 7);
+        let first = write_bundle(env._dir.path(), &key, "0.1.0", 1, None);
+        let second = write_bundle(env._dir.path(), &key, "0.2.1", 2, Some("0.1.0"));
+
+        install_bundle(&env, &key, &first, HealthCheck::skip()).unwrap();
+        assert!(install_bundle(&env, &key, &second, HealthCheck::forced(false)).is_err());
+
+        let report = install_bundle(&env, &key, &second, HealthCheck::forced(true)).unwrap();
+        assert_eq!(report.version, "0.2.1");
+        assert_eq!(report.previous.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            fs::read_link(env.paths.current_link()).unwrap(),
+            PathBuf::from("releases/0.2.1")
+        );
+        let state = State::load(&env.paths.state_file()).unwrap();
+        assert_eq!(state.current.as_deref(), Some("0.2.1"));
+        assert_eq!(state.previous.as_deref(), Some("0.1.0"));
+        assert_eq!(state.sequence, 2);
+    }
+
+    #[test]
+    fn test_install_replaces_unreferenced_stale_release() {
+        let env = test_env();
+        let key = test_key("test-2026", 7);
+        let first = write_bundle(env._dir.path(), &key, "0.1.0", 1, None);
+        let second = write_bundle(env._dir.path(), &key, "0.2.1", 2, Some("0.1.0"));
+
+        install_bundle(&env, &key, &first, HealthCheck::skip()).unwrap();
+        let stale = env.paths.release_dir("0.2.1");
+        fs::create_dir_all(stale.join("bin")).unwrap();
+        fs::write(stale.join("stale-marker"), b"left over").unwrap();
+
+        let report = install_bundle(&env, &key, &second, HealthCheck::skip()).unwrap();
+        assert_eq!(report.version, "0.2.1");
+        assert!(!stale.join("stale-marker").exists());
+        assert!(stale.join("bin/photo-frame-manager").is_file());
     }
 
     #[test]
@@ -1614,6 +1712,25 @@ mod tests {
         install_bundle(&env, &key, &bundle, HealthCheck::skip()).unwrap();
         let err = install_bundle(&env, &key, &bundle, HealthCheck::skip()).unwrap_err();
         assert!(matches!(err, UpdateError::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_install_does_not_replace_previous_release() {
+        let env = test_env();
+        let key = test_key("test-2026", 7);
+        let first = write_bundle(env._dir.path(), &key, "0.1.0", 1, None);
+        let second = write_bundle(env._dir.path(), &key, "0.2.1", 2, None);
+        install_bundle(&env, &key, &first, HealthCheck::skip()).unwrap();
+        install_bundle(&env, &key, &second, HealthCheck::skip()).unwrap();
+
+        let retry_previous = write_bundle(env._dir.path(), &key, "0.1.0", 3, None);
+        let err = install_bundle(&env, &key, &retry_previous, HealthCheck::skip()).unwrap_err();
+        assert!(matches!(err, UpdateError::Unsupported(_)), "{err:?}");
+        assert!(env
+            .paths
+            .release_dir("0.1.0")
+            .join("bin/photo-frame-manager")
+            .is_file());
     }
 
     fn seed_release(env: &TestEnv, version: &str) {

@@ -238,7 +238,10 @@ kept:    3 releases
 
 `gc` keeps `current`, `previous`, and the four most recently modified release
 directories, so at most six remain. It runs automatically after a successful
-install. A `gc` failure is a warning, not an install failure.
+install. A `gc` failure is a warning, not an install failure. Because `gc` keeps
+recent directories, including a newer failed release, it is not the way to clear
+a failed update: failed installs remove their release directory automatically,
+and retrying `install` replaces an unreferenced leftover directory.
 
 ```bash
 $ sudo photo-frame-update rollback
@@ -297,11 +300,13 @@ into staging, then flips one symlink.
    `manifest.json`: `format`, version name, `arch`, `min_version`, and every
    `files[]` hash. All three binaries must be listed and present.
 6. Apply policy checks:
-   - Refuse if `releases/<version>` already exists. The same version cannot be
-     installed twice.
    - Refuse if `sequence` is lower than the stored floor. An equal sequence is
      accepted only when the target version directory does not already exist.
    - Refuse if `min_version` is set and the active `current` version is older.
+   - Refuse if `releases/<version>` exists and is referenced as the current,
+     previous, `last_good`, or pending release. If it exists but is unreferenced
+     (for example a failed update left behind), remove it so the same bundle can
+     be retried.
 7. Rename the extracted directory to `/opt/photo-frame/releases/<version>` and
    flush the releases directory.
 8. Write the pending marker into `state.json` with `from`, `to`, `sequence`,
@@ -314,9 +319,10 @@ into staging, then flips one symlink.
     `previous` (when different), set `last_good`, raise the sequence floor,
     clear `pending`, append to the audit log, and run GC.
 13. On failure, activate the recorded previous release if it still exists and
-    restart the services. Then clear `pending`, record the revert, and return an
-    error. If there is no usable previous release, remove the `current` symlink,
-    clear `pending`, record the failure, and return an error.
+    restart the services. Then clear `pending`, remove the failed release
+    directory, record the revert, and return an error. If there is no usable
+    previous release, remove the `current` symlink, clear `pending`, remove the
+    failed release directory, record the failure, and return an error.
 
 The health check probes every 500 ms and requires exactly two things:
 
@@ -919,6 +925,11 @@ The operational logs stay on tmpfs and are lost on reboot:
 - `/tmp/photo-frame.log` for the manager
 - `/tmp/photo-frame-display.log` for the display app
 
+Each app logs its release version in its startup line (the release directory
+name when running from `/opt/photo-frame/releases/<version>`, or the build
+version for local development). This lets you match a restart in the tmpfs logs
+to an install or rollback entry in `/var/log/photo-frame/update.log`.
+
 ### Common failures
 
 | Message | Cause |
@@ -928,7 +939,7 @@ The operational logs stay on tmpfs and are lost on reboot:
 | `signature verification failed for key '…'` | Wrong key or a corrupted `.sha256.sig`. |
 | `SHA-256 mismatch for …` | The tarball does not match the `.sha256` file, or `--sha256` was wrong. |
 | `checksum sidecar must contain exactly one line` | The `.sha256` file has extra lines. Regenerate it with `sha256sum`. |
-| `release … already exists in /opt/photo-frame/releases` | The same version was installed before. Bump the version. |
+| `release … already exists in /opt/photo-frame/releases` | The same version is current, previous, `last_good`, or pending. Bump the version; unreferenced leftovers from failed installs are removed automatically. |
 | `bundle sequence … is lower than installed sequence …; refusing downgrade` | The sequence is below the floor. Build with a higher sequence. |
 | `bundle requires at least version …, but … is installed` | `min_version` is newer than the active release. |
 | `--sha256 is required when installing from an HTTPS URL` | Add the digest from the release notes. |

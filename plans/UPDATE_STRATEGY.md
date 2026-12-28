@@ -241,9 +241,10 @@ performs all of this **before** touching the live install:
    `--sha256` when it was supplied. `--sha256` is required for URL installs.
 4. Extract into a fresh directory under `.staging` and parse `manifest.json`.
    Check `format`, `version`, `arch`, and `min_version` (M3).
-5. Compare `sequence` with the stored floor; refuse anything lower. An equal
-   sequence is allowed only when the target release directory does not already
-   exist. There is no `--force` (M6).
+5. Compare `sequence` with the stored floor; refuse anything lower. Refuse if
+   the target release directory is referenced by current, previous, `last_good`,
+   or pending state; an unreferenced leftover from a failed install is removed
+   so a retry can proceed. There is no `--force` (M6).
 6. Verify each `files[]` entry's SHA-256 against the extracted payload (M2).
 7. Only now rename the staged tree into `releases/<version>` and proceed
    (Section 3.5).
@@ -291,8 +292,8 @@ Install sequence (all on ext4, all atomic via `rename()`):
 7. On success: set `current`, `previous`, `last_good`, and the sequence floor;
    clear `pending`; append to `update.log`; run `gc`.
 8. On failure: revert `current` to the previous release if it exists and
-   restart; otherwise remove `current`. Clear `pending`, record the failure, and
-   return an error.
+   restart; otherwise remove `current`. Clear `pending`, remove the failed
+   release directory, record the failure, and return an error.
 
 ### 3.6 Health check
 
@@ -394,11 +395,11 @@ message.
 | Hash mismatch / truncated bundle | Refuse; the staged copy is discarded |
 | Wrong arch | Refuse with a specific message |
 | Sequence lower than the floor | Refuse. An equal sequence is allowed only for a new version directory; there is no `--force`. |
-| Release directory already exists | Refuse; the same version cannot be installed twice |
+| Referenced release directory already exists | Refuse; an unreferenced directory from a failed attempt is replaced so retries work |
 | Disk full | Fail with an I/O error; the staged copy is cleaned up and the live install is untouched |
 | Power loss mid-copy/extract | Nothing installed; staging is incomplete and ignored |
 | Power loss mid-flip | Atomic symlink rename leaves old or new; the guard confirms or reverts |
-| New version fails health check | Automatic revert to previous, or removal of `current` when no fallback exists |
+| New version fails health check | Automatic revert to previous (or removal of `current` when no fallback exists), and failed release directory removed |
 | New version cannot start at all | The guard runs after the app units, detects the failed health check, and reverts |
 | Revert target missing | The guard clears `pending` and reports failure; `gc` keeps `previous` |
 | Corrupt rootfs/boot partition | Out of scope for A; recover by reflashing |

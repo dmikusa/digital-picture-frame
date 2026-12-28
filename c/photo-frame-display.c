@@ -883,6 +883,34 @@ static int handle_show_command(drmModeConnector *conn, drmModeModeInfo *mode)
 /* Main                                                                       */
 /* -------------------------------------------------------------------------- */
 
+/* Resolve the release directory from /proc/self/exe when running from the
+ * versioned update layout (/opt/photo-frame/releases/<version>/bin/...). */
+static void detect_release_version(char *out, size_t out_size)
+{
+    char exe[4096];
+    const char *marker = "/releases/";
+    ssize_t len;
+
+    snprintf(out, out_size, "dev");
+    len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0)
+        return;
+    exe[len] = '\0';
+
+    const char *start = strstr(exe, marker);
+    if (!start)
+        return;
+    start += strlen(marker);
+    const char *slash = strchr(start, '/');
+    if (!slash)
+        return;
+    size_t version_len = (size_t)(slash - start);
+    if (version_len == 0 || version_len >= out_size)
+        return;
+    memcpy(out, start, version_len);
+    out[version_len] = '\0';
+}
+
 int main(void)
 {
     memset(&g, 0, sizeof(g));
@@ -893,7 +921,10 @@ int main(void)
         fprintf(stderr, "Warning: cannot open %s, logging to stderr\n",
                 DISPLAY_LOG_PATH);
     }
-    log_msg(LOG_INFO, "Starting photo-frame-display (log %s)", DISPLAY_LOG_PATH);
+    char version[128];
+    detect_release_version(version, sizeof(version));
+    log_msg(LOG_INFO, "Starting photo-frame-display version %s (log %s)",
+            version, DISPLAY_LOG_PATH);
 
     struct display_config cfg = read_display_config();
     g.fade_duration = cfg.fade_duration;
