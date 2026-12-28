@@ -453,7 +453,11 @@ fn delete_api_still_returns_json_and_removes_source() {
 
 #[test]
 fn finish_via_form_returns_html_and_sets_finished() {
-    let s = TestServer::start();
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Valid Dropbox",
+        &[("access_token", "sl.good")],
+    )]);
 
     let response = s.post_empty_form("/api/finish");
 
@@ -466,7 +470,11 @@ fn finish_via_form_returns_html_and_sets_finished() {
 
 #[test]
 fn finish_via_json_returns_json() {
-    let s = TestServer::start();
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Valid Dropbox",
+        &[("access_token", "sl.good")],
+    )]);
 
     let response = s.post_json("/api/finish", "{}");
 
@@ -767,10 +775,22 @@ fn home_page_with_no_sources_shows_welcome_guidance() {
         !page.contains("0 source(s) configured"),
         "home page must not show a zero-source count: {page}"
     );
+    assert!(
+        !page.contains("Finish Setup"),
+        "home page must not have a Finish Setup button: {page}"
+    );
+    assert!(
+        !page.contains("action=\"/api/finish\""),
+        "home page must not post directly to finish: {page}"
+    );
+    assert!(
+        page.contains("apply them on the Finish tab"),
+        "home page must explain that changes are applied on the Finish tab: {page}"
+    );
 }
 
 #[test]
-fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
+fn navigation_has_home_sources_and_finish_tabs_only() {
     let s = TestServer::start();
 
     let home = s.get("/").text().expect("read home page");
@@ -782,6 +802,13 @@ fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
         !home.contains("href=\"/sources/add\""),
         "home page should not link to the add page: {home}"
     );
+    let home_pos = home.find("href=\"/\"").expect("home nav link");
+    let sources_pos = home.find("href=\"/sources\"").expect("sources nav link");
+    let finish_pos = home.find("href=\"/finish\"").expect("finish nav link");
+    assert!(
+        home_pos < sources_pos && sources_pos < finish_pos,
+        "Finish tab must come after Sources: {home}"
+    );
 
     let sources = s.get("/sources").text().expect("read sources page");
     assert!(
@@ -792,6 +819,232 @@ fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
         sources.contains("<a href=\"/sources/add\" class=\"btn\">+ Add Source</a>"),
         "sources page must keep its + Add Source link: {sources}"
     );
+    assert!(
+        !sources.contains("action=\"/api/finish\""),
+        "sources page must not have its own Finish Setup button: {sources}"
+    );
+}
+
+#[test]
+fn finish_rejects_an_empty_source_list() {
+    let s = TestServer::start();
+
+    let form = s.post_empty_form("/api/finish");
+    assert_eq!(form.status(), 400);
+    assert!(content_type(&form).starts_with("text/html"));
+    let body = form.text().expect("read empty-list error page");
+    assert!(body.contains("at least one"), "error page: {body}");
+    assert!(!s.server.finished());
+
+    let json = s.post_json("/api/finish", "{}");
+    assert_eq!(json.status(), 400);
+    assert!(content_type(&json).starts_with("application/json"));
+    let body = json.text().expect("read empty-list error JSON");
+    assert!(body.contains("at least one"), "error JSON: {body}");
+    assert!(!s.server.finished());
+}
+
+#[test]
+fn finish_tab_starts_with_no_pending_changes() {
+    let s = TestServer::start();
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must not appear before the user changes config: {home}"
+    );
+
+    let response = s.get("/finish");
+    assert_eq!(response.status(), 200);
+    assert!(content_type(&response).starts_with("text/html"));
+    let page = response.text().expect("read finish page");
+    assert!(
+        page.contains("There are no pending changes."),
+        "finish page: {page}"
+    );
+    assert!(
+        page.contains("action=\"/api/finish\""),
+        "finish page must have an apply form: {page}"
+    );
+    assert!(
+        page.contains("action=\"/api/revert\""),
+        "finish page must have a revert form: {page}"
+    );
+    assert!(
+        page.contains("class=\"active\">Finish</a>"),
+        "Finish nav tab must be active: {page}"
+    );
+}
+
+#[test]
+fn staging_changes_shows_toast_and_finish_summary() {
+    let s = TestServer::start();
+
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[
+            ("name", "My Dropbox"),
+            ("access_token", "sl.x"),
+            ("check_interval_seconds", "3600"),
+        ],
+    );
+    assert_eq!(save.status(), 303);
+
+    for path in ["/", "/sources"] {
+        let page = s.get(path).text().expect("read page with toast");
+        assert!(
+            page.contains("class=\"toast\""),
+            "{path} must show the pending-changes toast: {page}"
+        );
+        assert!(
+            page.contains("not saved yet"),
+            "{path} toast must say changes are not saved yet: {page}"
+        );
+    }
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("Changes Not Yet Applied"),
+        "finish page must explain changes are not applied: {page}"
+    );
+    assert!(
+        page.contains("<strong>Add</strong> My Dropbox"),
+        "finish page must summarize the addition: {page}"
+    );
+    assert!(
+        page.contains("Apply Changes"),
+        "finish page must offer Apply Changes: {page}"
+    );
+    assert!(
+        page.contains("Revert Changes"),
+        "finish page must offer Revert Changes: {page}"
+    );
+
+    // Removing the only staged source returns to the saved state, so the
+    // pending indicator goes away again.
+    let delete = s.post_empty_form("/api/sources/My%20Dropbox");
+    assert_eq!(delete.status(), 303);
+    let home = s.get("/").text().expect("read home page after delete");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must clear when changes return to the saved state: {home}"
+    );
+    let page = s
+        .get("/finish")
+        .text()
+        .expect("read finish page after delete");
+    assert!(
+        page.contains("There are no pending changes."),
+        "finish page should have no changes after delete: {page}"
+    );
+}
+
+#[test]
+fn finish_page_summarizes_updates_and_removals() {
+    let s = TestServer::start_with(vec![
+        staged_source("dropbox", "Keep", &[("access_token", "sl.old")]),
+        staged_source("dropbox", "Remove Me", &[("access_token", "sl.x")]),
+    ]);
+
+    let update = s.post_form(
+        "/api/sources/dropbox",
+        &[
+            ("name", "Keep"),
+            ("access_token", "sl.new"),
+            ("check_interval_seconds", "7200"),
+        ],
+    );
+    assert_eq!(update.status(), 303);
+    let delete = s.post_empty_form("/api/sources/Remove%20Me");
+    assert_eq!(delete.status(), 303);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("<strong>Update</strong> Keep"),
+        "finish page must summarize the update: {page}"
+    );
+    assert!(
+        page.contains("<strong>Remove</strong> Remove Me"),
+        "finish page must summarize the removal: {page}"
+    );
+    assert!(
+        page.contains("Sources After Applying"),
+        "finish page must show the resulting sources: {page}"
+    );
+    assert!(
+        !page.contains("<li>Remove Me"),
+        "removed source must not appear in the resulting source list: {page}"
+    );
+}
+
+#[test]
+fn revert_restores_saved_sources_and_clears_pending_changes() {
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Saved",
+        &[("access_token", "sl.saved")],
+    )]);
+
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[("name", "Added"), ("access_token", "sl.added")],
+    );
+    assert_eq!(save.status(), 303);
+    assert_eq!(s.server.take_sources().len(), 2);
+
+    let revert = s.post_empty_form("/api/revert");
+    assert_eq!(revert.status(), 303);
+    assert_eq!(location(&revert), "/finish");
+
+    let sources = s.server.take_sources();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name, "Saved");
+    let home = s.get("/").text().expect("read home page after revert");
+    assert!(
+        !home.contains("class=\"toast\""),
+        "toast must clear after revert: {home}"
+    );
+
+    // The JSON API can revert too.
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[("name", "Added Again"), ("access_token", "sl.added")],
+    );
+    assert_eq!(save.status(), 303);
+    let revert = s.post_json("/api/revert", "{}");
+    assert_eq!(revert.status(), 200);
+    assert!(content_type(&revert).starts_with("application/json"));
+    assert_eq!(s.server.take_sources().len(), 1);
+}
+
+#[test]
+fn finish_page_blocks_applying_when_all_sources_are_removed() {
+    let s = TestServer::start_with(vec![staged_source(
+        "dropbox",
+        "Only Source",
+        &[("access_token", "sl.x")],
+    )]);
+
+    let delete = s.post_empty_form("/api/sources/Only%20Source");
+    assert_eq!(delete.status(), 303);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("No sources would remain"),
+        "finish page must warn that no sources remain: {page}"
+    );
+    assert!(
+        page.contains("Add at least one source"),
+        "finish page must explain how to fix it: {page}"
+    );
+    assert!(
+        page.contains("<button disabled>Apply Changes</button>"),
+        "Apply Changes must be disabled with no sources: {page}"
+    );
+
+    let finish = s.post_empty_form("/api/finish");
+    assert_eq!(finish.status(), 400);
+    assert!(!s.server.finished());
 }
 
 #[test]

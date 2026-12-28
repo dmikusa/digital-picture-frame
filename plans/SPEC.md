@@ -267,13 +267,18 @@ idle timeout) and on shutdown.
   regenerated for every config session and shown on screen and in
   `/tmp/photo-frame-setup.txt`.
 - Every route is behind HTTP Basic Auth. There are no unauthenticated callbacks.
-- Admin changes are staged in memory, seeded with the current sources. `Finish`
-  validates every entry and atomically rewrites `config.toml` (temp file created
-  with mode 0600 in the same directory, then `rename()`). A validation failure
-  returns 400 and a save failure returns 500; either way the server keeps running
-  with `finished` false so the user can fix the problem and retry. Leaving config
-  mode without finishing writes nothing, and leaving after a successful finish
-  does not write the file a second time.
+- Admin changes are staged in memory, seeded with the current sources. The nav
+  has Home, Sources, and Finish tabs. While staged sources differ from the saved
+  configuration, pages show a toast pointing to the Finish tab. `/finish`
+  summarizes adds, updates, and removals, explains that changes are not applied
+  yet, and offers Apply Changes or Revert Changes (restoring the saved sources).
+  `POST /api/finish` validates every entry and atomically rewrites `config.toml`
+  (temp file created with mode 0600 in the same directory, then `rename()`); at
+  least one source is required. A validation failure returns 400 and a save
+  failure returns 500; either way the server keeps running with `finished` false
+  so the user can fix the problem and retry. Leaving config mode without
+  finishing writes nothing, and leaving after a successful finish does not write
+  the file a second time.
 - `GET /api/sources` and `GET /api/status` redact sensitive parameter values
   (`access_token`, `api_key`, `refresh_token`, `client_id`, `client_secret`,
   `app_key`, `app_secret`, `service_account_json`) as `"***"`. Staging,
@@ -283,18 +288,20 @@ Routes:
 
 | Route | Method | Description |
 |-------|--------|-------------|
-| `/` | GET | Dashboard with staged source cards |
+| `/` | GET | Dashboard with staged source cards and save guidance |
 | `/sources` | GET | Source list with delete forms |
 | `/sources/add` | GET | Source type picker |
 | `/sources/dropbox` | GET | Dropbox form |
 | `/sources/google-drive` | GET | Public Google Drive form |
 | `/sources/google-drive-service-account` | GET | Service-account form and instructions |
+| `/finish` | GET | Pending-change summary with apply and revert actions |
 | `/api/sources` | GET | Staged sources as JSON (credentials redacted) |
 | `/api/sources/dropbox` | POST | Stage a Dropbox source |
 | `/api/sources/google-drive` | POST | Stage a Google Drive source |
 | `/api/sources/<name>` | DELETE / POST | Remove a staged source |
 | `/api/status` | GET | Staged sources plus `sync-status.json` (credentials redacted) |
-| `/api/finish` | POST | Validate, save, and stop the server; 400 on invalid input, 500 on save failure |
+| `/api/revert` | POST | Restore staged sources to the saved list |
+| `/api/finish` | POST | Validate, save, and stop the server; 400 on invalid input or no sources, 500 on save failure |
 
 Browser source form posts receive `303` redirects, the finish form returns an
 HTML success page, and JSON requests receive JSON. Invalid input returns an HTML

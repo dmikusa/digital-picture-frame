@@ -194,10 +194,14 @@ URL from the fallback file, or copy it off the frame, to finish setup. The file
 is removed when config mode exits — after **Finish**, on USB removal, on the idle
 timeout, and on shutdown.
 
-The admin session stages changes in memory. **Finish** validates them and
-atomically rewrites `config.toml`; a validation error is reported without
-stopping the server, and a write failure leaves the server running so the user
-can fix the problem and retry. Leaving config mode (USB removal or the
+The admin session stages changes in memory. Source pages show a toast while
+staged changes differ from the saved configuration. The **Finish** tab explains
+that those changes are not applied yet, summarizes additions, updates, and
+removals, and offers **Apply Changes** or **Revert Changes** (which restores the
+saved source list). Applying validates the sources and atomically rewrites
+`config.toml`; at least one source is required. A validation error is reported
+without stopping the server, and a write failure leaves the server running so
+the user can fix the problem and retry. Leaving config mode (USB removal or the
 10-minute idle timeout) discards staged changes without writing anything.
 
 Leaving config mode sends `RESUME` to the display app. If that write fails (for

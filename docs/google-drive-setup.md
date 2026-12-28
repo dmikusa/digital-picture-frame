@@ -64,14 +64,14 @@ you share the folder with.
 ## 5. Add the source in the admin UI
 
 1. Start config mode (insert a USB drive or use the QR code on screen).
-2. Open the admin URL and go to **Add → Google Drive (Private, Service
-   Account)**.
+2. Open the admin URL and go to **Sources → + Add Source → Google Drive
+   (Private, Service Account)**.
 3. Fill in:
    - **Name**: any label, for example `Family Drive`.
    - **Folder ID**: the ID from step 4.
    - **Check Interval**: how often to look for new photos, in seconds.
    - **Service Account JSON Key**: paste the entire JSON file.
-4. Click **Save**, then **Finish Setup**.
+4. Click **Save**, then open the **Finish** tab and click **Apply Changes**.
 
 The frame validates the folder when the source first connects. If it reports a
 permission error, confirm the folder is shared with the exact `client_email`

@@ -19,7 +19,8 @@
 </div>
 {% endfor %}
 {% endif %}
-<form method="post" action="/api/finish">
-    <button>Finish Setup</button>
-</form>
+<div class="card">
+    <h2>Saving Changes</h2>
+    <p>Configuration changes are not saved automatically. Review and apply them on the Finish tab to save them permanently. Leaving config mode without applying them discards your changes.</p>
+</div>
 {% endblock %}

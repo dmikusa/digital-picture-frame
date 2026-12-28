@@ -106,33 +106,59 @@ struct ConfigSaveTarget {
 // Askama templates — compiled from templates/*.html at build time
 // ---------------------------------------------------------------------------
 
+/// One source-level difference between the saved and staged configuration,
+/// shown on the Finish page before changes are applied.
+struct SourceChange {
+    verb: &'static str,
+    name: String,
+    source_type: String,
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
+    has_changes: bool,
 }
 
 #[derive(Template)]
 #[template(path = "sources.html")]
 struct SourcesTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
+    has_changes: bool,
 }
 
 #[derive(Template)]
 #[template(path = "add_source.html")]
-struct AddSourceTemplate;
+struct AddSourceTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "dropbox_form.html")]
-struct DropboxFormTemplate;
+struct DropboxFormTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "gdrive_form.html")]
-struct GdriveFormTemplate;
+struct GdriveFormTemplate {
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "gdrive_service_account_form.html")]
-struct GdriveServiceAccountFormTemplate;
+struct GdriveServiceAccountFormTemplate {
+    has_changes: bool,
+}
+
+#[derive(Template)]
+#[template(path = "finish_setup.html")]
+struct FinishSetupTemplate<'a> {
+    sources: &'a Vec<RemoteSourceConfig>,
+    changes: &'a Vec<SourceChange>,
+    has_changes: bool,
+}
 
 #[derive(Template)]
 #[template(path = "finish.html")]
@@ -144,6 +170,10 @@ pub struct AdminServer {
     /// Address the HTTP server binds to. Config mode listens on all interfaces;
     /// the local dev harness narrows this to loopback.
     bind_addr: String,
+    /// Sources as they were loaded from the saved config when this session
+    /// started. The Finish page compares staged changes against this snapshot
+    /// and reverting restores it.
+    initial_sources: Vec<RemoteSourceConfig>,
     staged_sources: Arc<Mutex<Vec<RemoteSourceConfig>>>,
     finished: Arc<AtomicBool>,
     last_request: Arc<Mutex<Instant>>,
@@ -162,6 +192,7 @@ impl AdminServer {
             port,
             password,
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: staged_sources.clone(),
             staged_sources: Arc::new(Mutex::new(staged_sources)),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
@@ -213,6 +244,11 @@ impl AdminServer {
 
     pub fn take_sources(&self) -> Vec<RemoteSourceConfig> {
         lock_or_recover(&self.staged_sources).clone()
+    }
+
+    fn has_pending_changes(&self) -> bool {
+        let staged = lock_or_recover(&self.staged_sources);
+        !config_changes(&self.initial_sources, &staged).is_empty()
     }
 
     pub fn run(&self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
@@ -316,23 +352,50 @@ impl AdminServer {
             }
             (Method::Get, "/api/status") => self.api_status(),
             (Method::Post, "/api/finish") => self.api_finish(request),
+            (Method::Post, "/api/revert") => self.api_revert(request),
 
             // ---- HTML pages ---------------------------------------------------
             (Method::Get, "/") => {
                 // Clone before rendering so a template panic cannot poison the
                 // staged-sources lock or hold it while writing the response.
                 let sources = lock_or_recover(&self.staged_sources).clone();
-                serve_template(&DashboardTemplate { sources: &sources })
+                let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                serve_template(&DashboardTemplate {
+                    sources: &sources,
+                    has_changes,
+                })
             }
             (Method::Get, "/sources") => {
                 let sources = lock_or_recover(&self.staged_sources).clone();
-                serve_template(&SourcesTemplate { sources: &sources })
+                let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                serve_template(&SourcesTemplate {
+                    sources: &sources,
+                    has_changes,
+                })
             }
-            (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate),
-            (Method::Get, "/sources/dropbox") => serve_template(&DropboxFormTemplate),
-            (Method::Get, "/sources/google-drive") => serve_template(&GdriveFormTemplate),
+            (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
+            (Method::Get, "/sources/dropbox") => serve_template(&DropboxFormTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
+            (Method::Get, "/sources/google-drive") => serve_template(&GdriveFormTemplate {
+                has_changes: self.has_pending_changes(),
+            }),
             (Method::Get, "/sources/google-drive-service-account") => {
-                serve_template(&GdriveServiceAccountFormTemplate)
+                serve_template(&GdriveServiceAccountFormTemplate {
+                    has_changes: self.has_pending_changes(),
+                })
+            }
+            (Method::Get, "/finish") => {
+                let sources = lock_or_recover(&self.staged_sources).clone();
+                let changes = config_changes(&self.initial_sources, &sources);
+                let has_changes = !changes.is_empty();
+                serve_template(&FinishSetupTemplate {
+                    sources: &sources,
+                    changes: &changes,
+                    has_changes,
+                })
             }
 
             _ => Response::from_string("Not Found")
@@ -521,6 +584,18 @@ impl AdminServer {
             )
         }
     }
+
+    /// Discard staged changes and restore the sources loaded from the saved
+    /// config when this session began.
+    fn api_revert(&self, request: &Request) -> Response<Box<dyn std::io::Read + Send>> {
+        *lock_or_recover(&self.staged_sources) = self.initial_sources.clone();
+        log::info!("Staged configuration changes reverted");
+        if wants_html(request) {
+            redirect_response("/finish")
+        } else {
+            json_response(200, r#"{"ok":true,"message":"Pending changes reverted."}"#)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -643,12 +718,59 @@ fn redact_sources(sources: &[RemoteSourceConfig]) -> Vec<RemoteSourceConfig> {
     sources.iter().map(redact_source).collect()
 }
 
+/// Summarize how the staged source list differs from the saved configuration.
+/// Order-only differences are ignored because source order has no meaning.
+fn config_changes(
+    initial: &[RemoteSourceConfig],
+    staged: &[RemoteSourceConfig],
+) -> Vec<SourceChange> {
+    let initial_by_name: HashMap<&str, &RemoteSourceConfig> = initial
+        .iter()
+        .map(|source| (source.name.as_str(), source))
+        .collect();
+    let staged_names: HashSet<&str> = staged.iter().map(|source| source.name.as_str()).collect();
+    let mut changes = Vec::new();
+
+    for source in staged {
+        match initial_by_name.get(source.name.as_str()) {
+            None => changes.push(SourceChange {
+                verb: "Add",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            }),
+            Some(previous) if *previous != source => changes.push(SourceChange {
+                verb: "Update",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    for source in initial {
+        if !staged_names.contains(source.name.as_str()) {
+            changes.push(SourceChange {
+                verb: "Remove",
+                name: source.name.clone(),
+                source_type: source.source_type.clone(),
+            });
+        }
+    }
+
+    changes
+}
+
 /// Validate the staged source list at "Finish" time.
 ///
-/// An empty list is valid: it means the user removed every source. Sources of
-/// unknown types are accepted (other integrations may use the same schema),
-/// but Dropbox and Google Drive entries must be complete enough to sync.
+/// At least one source is required so finishing setup cannot leave the frame
+/// with nothing configured. Sources of unknown types are accepted (other
+/// integrations may use the same schema), but Dropbox and Google Drive entries
+/// must be complete enough to sync.
 fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err("Add at least one photo source before applying changes.".into());
+    }
+
     let mut names = HashSet::new();
 
     for (index, source) in sources.iter().enumerate() {
@@ -999,9 +1121,41 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_allows_empty_list() {
-        // Removing every source is a supported action.
-        assert!(validate_sources(&[]).is_ok());
+    fn test_validate_rejects_empty_list() {
+        let err = validate_sources(&[]).unwrap_err();
+        assert!(err.contains("at least one"), "got: {err}");
+    }
+
+    #[test]
+    fn test_config_changes_summarizes_add_update_remove() {
+        let kept = source("dropbox", "Kept", &[("access_token", "sl.a")], 3600);
+        let removed = source("dropbox", "Removed", &[("access_token", "sl.b")], 3600);
+        let updated_before = source("dropbox", "Updated", &[("access_token", "sl.old")], 3600);
+        let updated_after = source("dropbox", "Updated", &[("access_token", "sl.new")], 3600);
+        let added = source("google_drive", "Added", &[("folder_id", "f1")], 3600);
+
+        let changes = config_changes(
+            &[kept.clone(), removed, updated_before],
+            &[updated_after, kept, added],
+        );
+        let summary: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                (
+                    change.verb,
+                    change.name.as_str(),
+                    change.source_type.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Update", "Updated", "dropbox"),
+                ("Add", "Added", "google_drive"),
+                ("Remove", "Removed", "dropbox"),
+            ]
+        );
     }
 
     #[test]
@@ -1275,6 +1429,7 @@ mod tests {
             port: 0,
             password: String::new(),
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
@@ -1310,6 +1465,7 @@ mod tests {
             port: 0,
             password: String::new(),
             bind_addr: "0.0.0.0".to_string(),
+            initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),

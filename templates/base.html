@@ -18,19 +18,30 @@
         form textarea{font-family:ui-monospace,monospace;font-size:.85em;resize:vertical}
         button,.btn{display:inline-block;padding:8px 16px;background:#246;color:#eee;border:none;border-radius:4px;font-size:1em;cursor:pointer;text-decoration:none}
         button:hover,.btn:hover{background:#358}
+        button:disabled{opacity:.5;cursor:not-allowed}
+        button:disabled:hover{background:#246}
         .danger{background:#622}
         .danger:hover{background:#844}
+        .danger:disabled:hover{background:#622}
         .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
         .muted{color:#888;font-size:.85em}
         pre{background:#222;padding:8px;border-radius:4px;word-break:break-all;font-size:.85em}
         ol{line-height:1.6}
+        .toast{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);width:calc(100% - 16px);max-width:464px;padding:10px 12px;border-radius:6px;background:#8a5a00;color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.5);font-size:.9em;text-align:center;z-index:10}
+        .toast a{color:#fff;font-weight:bold}
     </style>
 </head>
 <body>
     <nav>
         <a href="/" class="{% block home_active %}{% endblock %}">Home</a>
         <a href="/sources" class="{% block sources_active %}{% endblock %}">Sources</a>
+        <a href="/finish" class="{% block finish_active %}{% endblock %}">Finish</a>
     </nav>
     {% block content %}{% endblock %}
+    {% if has_changes %}
+    <div class="toast" role="status">
+        Configuration changes are not saved yet. <a href="/finish">Finish</a> to apply them permanently.
+    </div>
+    {% endif %}
 </body>
 </html>
