@@ -84,6 +84,30 @@ Any auto-mount solution that mounts USB drives there works:
 - **Debian/Raspberry Pi OS:** `usbmount` (auto-mounts to `/media/usb0`, `/media/usb1`, etc.)
 - **Manual:** Add entries to `/etc/fstab` or use `systemd` mount units
 
+### Enable DRM Display Support
+
+The Photo Frame Display service opens `/dev/dri/card0`, which is provided by the VideoCore KMS driver. It is disabled by default on DietPi and may also be off on other headless or minimal distributions; a system that boots into a desktop likely has it enabled already. If it is off, the display service will fail to start until it is enabled.
+
+Edit `/boot/firmware/config.txt` (or `/boot/config.txt` on older images). For DietPi, look for this section and uncomment the `dtoverlay` line if needed:
+
+```ini
+# Enable KMS/DRM display driver, recommended when a GUI application or desktop is used.
+# Remove ",noaudio" if HDMI audio is needed, or enable it via dietpi-config.
+dtoverlay=vc4-kms-v3d,noaudio
+```
+
+For other distros, check for `dtoverlay=vc4-kms-v3d` and add it if not present. The `,noaudio` suffix is optional (it disables HDMI audio).
+
+Do not place the line under a `[...]` conditional section header (like `[pi4]`) unless that section matches your device. If the file uses sections, put it under `[all]`; otherwise leave it with no section header.
+
+Reboot the device (`sudo reboot`) to apply the device tree overlay. After reboot, confirm the DRM device exists:
+
+```bash
+ls -l /dev/dri/card0
+```
+
+Do this before installing the package so the services can start on first boot.
+
 ### Install Dependencies & Software
 
 Fetch the latest version of the [Photo Frame software](https://github.com/dmikusa/digital-picture-frame/releases) from our Github Releases page.
