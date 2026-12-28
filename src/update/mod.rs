@@ -23,8 +23,7 @@
 //!   releases/<version>/{manifest.json,bin/...}
 //!   current -> releases/<version>      (symlink, replaced with rename)
 //!   .staging/                          (same filesystem, never active)
-//! /var/lib/photo-frame/update/state.json
-//! /var/log/photo-frame/update.log
+//! /var/lib/photo-frame/update/{state.json,update.log}
 //! ```
 //!
 //! A bundle is a `.tar.gz` with `manifest.json` and `bin/photo-frame-{manager,
@@ -68,8 +67,9 @@ pub use state::{Pending, State};
 pub const DEFAULT_ROOT: &str = "/opt/photo-frame";
 /// Production update state directory.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/photo-frame/update";
-/// Production audit log (persistent storage, root-only).
-pub const DEFAULT_LOG_PATH: &str = "/var/log/photo-frame/update.log";
+/// Production audit log, kept beside state on persistent storage because
+/// `/var/log` may be a tmpfs (for example DietPi's RAMlog).
+pub const DEFAULT_LOG_PATH: &str = "/var/lib/photo-frame/update/update.log";
 
 /// Errors from update verification and installation.
 ///
@@ -284,7 +284,7 @@ mod tests {
         );
         assert_eq!(
             paths.log_path,
-            PathBuf::from("/var/log/photo-frame/update.log")
+            PathBuf::from("/var/lib/photo-frame/update/update.log")
         );
         assert_eq!(
             paths.release_dir("0.2.1"),

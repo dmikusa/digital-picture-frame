@@ -221,6 +221,7 @@ fn command_status(args: &[String]) -> i32 {
             }
             println!("sequence:   {}", report.state.sequence);
             println!("releases:   {}", report.release_count);
+            println!("audit log:  {}", paths.log_path.display());
             match &report.current_link {
                 Some(target) if report.current_link_valid => println!(
                     "current link: {} -> releases/{}",

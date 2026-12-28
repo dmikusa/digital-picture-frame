@@ -108,8 +108,10 @@ not list them.
 | `min_version` | Optional. Refuse if the installed `current` is older than this. `null` means no minimum. |
 | `files[]` | Every installed file with its relative path and SHA-256. |
 
-There is no `product`, `size`, or `mode` field. The extractor sets modes: files
-under `bin/` become `0755`, everything else becomes `0644`.
+There is no `product`, `size`, or `mode` field. The extractor sets the release
+directory and its subdirectories to `0755` so the unprivileged service user can
+execute them, files under `bin/` become `0755`, and everything else becomes
+`0644`.
 
 The `.sha256` file is standard `sha256sum` output. Note the two spaces between
 the digest and the file name:
@@ -223,6 +225,7 @@ last_good:  0.2.0
 pending:    none
 sequence:   7
 releases:   3
+audit log:  /var/lib/photo-frame/update/update.log
 current link: /opt/photo-frame/current -> releases/0.2.0
 ```
 
@@ -238,7 +241,10 @@ kept:    3 releases
 
 `gc` keeps `current`, `previous`, and the four most recently modified release
 directories, so at most six remain. It runs automatically after a successful
-install. A `gc` failure is a warning, not an install failure.
+install. A `gc` failure is a warning, not an install failure. Because `gc` keeps
+recent directories, including a newer failed release, it is not the way to clear
+a failed update: failed installs remove their release directory automatically,
+and retrying `install` replaces an unreferenced leftover directory.
 
 ```bash
 $ sudo photo-frame-update rollback
@@ -297,11 +303,13 @@ into staging, then flips one symlink.
    `manifest.json`: `format`, version name, `arch`, `min_version`, and every
    `files[]` hash. All three binaries must be listed and present.
 6. Apply policy checks:
-   - Refuse if `releases/<version>` already exists. The same version cannot be
-     installed twice.
    - Refuse if `sequence` is lower than the stored floor. An equal sequence is
      accepted only when the target version directory does not already exist.
    - Refuse if `min_version` is set and the active `current` version is older.
+   - Refuse if `releases/<version>` exists and is referenced as the current,
+     previous, `last_good`, or pending release. If it exists but is unreferenced
+     (for example a failed update left behind), remove it so the same bundle can
+     be retried.
 7. Rename the extracted directory to `/opt/photo-frame/releases/<version>` and
    flush the releases directory.
 8. Write the pending marker into `state.json` with `from`, `to`, `sequence`,
@@ -314,9 +322,10 @@ into staging, then flips one symlink.
     `previous` (when different), set `last_good`, raise the sequence floor,
     clear `pending`, append to the audit log, and run GC.
 13. On failure, activate the recorded previous release if it still exists and
-    restart the services. Then clear `pending`, record the revert, and return an
-    error. If there is no usable previous release, remove the `current` symlink,
-    clear `pending`, record the failure, and return an error.
+    restart the services. Then clear `pending`, remove the failed release
+    directory, record the revert, and return an error. If there is no usable
+    previous release, remove the `current` symlink, clear `pending`, remove the
+    failed release directory, record the failure, and return an error.
 
 The health check probes every 500 ms and requires exactly two things:
 
@@ -867,9 +876,7 @@ starts does not leave the device in a half-activated state. Reconnect and read
 
 /var/lib/photo-frame/update/
   state.json                   # root-only, mode 0600
-
-/var/log/photo-frame/
-  update.log                   # append-only, root-only, mode 0600
+  update.log                   # append-only audit log, root-only, mode 0600
 ```
 
 `state.json` looks like this:
@@ -904,8 +911,10 @@ not move `current` back.
 
 ### Audit log
 
-`/var/log/photo-frame/update.log` is the record that survives a reboot. One line
-per install, rollback, or guard action, with whitespace-free fields:
+`/var/lib/photo-frame/update/update.log` holds the install audit trail. It lives
+beside `state.json` on persistent storage rather than under `/var/log`, which may
+be a tmpfs (such as DietPi's RAMlog). One line per install, rollback, or guard
+action, with whitespace-free fields:
 
 ```
 2026-10-26T18:12:03Z action=install from=0.1.0 to=0.2.0 version=0.2.0 sequence=7 key_id=2026-10 source=https://github.com/dmikusa/photo-frame/releases/download/v0.2.0/photo-frame-0.2.0-arm64.tar.gz result=success
@@ -919,6 +928,11 @@ The operational logs stay on tmpfs and are lost on reboot:
 - `/tmp/photo-frame.log` for the manager
 - `/tmp/photo-frame-display.log` for the display app
 
+Each app logs its release version in its startup line (the release directory
+name when running from `/opt/photo-frame/releases/<version>`, or the build
+version for local development). This lets you match a restart in the tmpfs logs
+to an install or rollback entry in `/var/lib/photo-frame/update/update.log`.
+
 ### Common failures
 
 | Message | Cause |
@@ -928,7 +942,7 @@ The operational logs stay on tmpfs and are lost on reboot:
 | `signature verification failed for key '…'` | Wrong key or a corrupted `.sha256.sig`. |
 | `SHA-256 mismatch for …` | The tarball does not match the `.sha256` file, or `--sha256` was wrong. |
 | `checksum sidecar must contain exactly one line` | The `.sha256` file has extra lines. Regenerate it with `sha256sum`. |
-| `release … already exists in /opt/photo-frame/releases` | The same version was installed before. Bump the version. |
+| `release … already exists in /opt/photo-frame/releases` | The same version is current, previous, `last_good`, or pending. Bump the version; unreferenced leftovers from failed installs are removed automatically. |
 | `bundle sequence … is lower than installed sequence …; refusing downgrade` | The sequence is below the floor. Build with a higher sequence. |
 | `bundle requires at least version …, but … is installed` | `min_version` is newer than the active release. |
 | `--sha256 is required when installing from an HTTPS URL` | Add the digest from the release notes. |
@@ -945,7 +959,7 @@ The operational logs stay on tmpfs and are lost on reboot:
 systemctl status photo-frame-update-guard.service
 sudo photo-frame-update status
 sudo cat /var/lib/photo-frame/update/state.json
-sudo tail -n 20 /var/log/photo-frame/update.log
+sudo tail -n 20 /var/lib/photo-frame/update/update.log
 ```
 
 The guard runs after the app units, so it can revert a release that starts but is
