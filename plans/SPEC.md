@@ -70,7 +70,8 @@ primitives. There is no async runtime (no tokio) and no third-party CSV parser.
   - Checks the shared in-memory dedup set.
   - Converts with ImageMagick into `photos_dir/YYYY/MM/DD/DDDDD_<name>.jpg`,
     where `DDDDD` is the zero-padded CSV line index.
-  - Appends `path,original_name,hash` to the CSV index.
+  - Appends `path,original_name,hash,usb` to the CSV index. All USB drives
+    (and `--import-dir` local imports) share the single `usb` source.
 - **Imports are serialized.** A process-wide `IMPORT_LOCK` is held per photo
   across the dedup check, conversion, rotation, index append, and dedup insert.
   USB imports and remote downloads both go through `import_single_photo()`, so
@@ -93,7 +94,8 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
   elapsed since the most recent successful sync or failed attempt. Failed
   attempts still wait for the next interval instead of retrying every pass.
 - New sources sync immediately after being added. Removed sources are dropped
-  from the sync status; their cursor entries are left in place.
+  from the sync status, and their cursor entries are removed when the config is
+  reloaded so a later re-add syncs its photos again.
 - Cursors are stored in `{photos_dir}/sync-cursors.json`, keyed by source name.
   A value is a provider cursor (`dbx:<cursor>` or `gdrive:<pageToken>`) or a
   legacy Unix timestamp in seconds.
@@ -172,6 +174,8 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
 - Import or conversion failures after a successful download are logged and
   skipped; they do not pin the cursor forever.
 - Duplicate photos are skipped by the shared dedup set.
+- Imported photos are attributed to their source in the index: the remote source
+  name for Dropbox/Google Drive, or `usb` for USB and local-directory imports.
 
 #### First sync
 
@@ -274,11 +278,22 @@ idle timeout) and on shutdown.
   yet, and offers Apply Changes or Revert Changes (restoring the saved sources).
   `POST /api/finish` validates every entry and atomically rewrites `config.toml`
   (temp file created with mode 0600 in the same directory, then `rename()`); at
-  least one source is required. A validation failure returns 400 and a save
-  failure returns 500; either way the server keeps running with `finished` false
-  so the user can fix the problem and retry. Leaving config mode without
-  finishing writes nothing, and leaving after a successful finish does not write
-  the file a second time.
+  least one active source is required (a configured remote source or USB photos
+  in the index). A validation failure returns 400 and a save failure returns 500;
+  either way the server keeps running with `finished` false so the user can fix
+  the problem and retry. Leaving config mode without finishing writes nothing,
+  and leaving after a successful finish does not write the file a second time.
+- The built-in **USB** source is always shown on Home and Sources. It is
+  **Active** when the index contains at least one `usb`-sourced photo and
+  **Not setup** otherwise. Sources shows the USB photo count; when there are
+  none it shows instructions for inserting a USB drive. USB is not a
+  `config.toml` entry and cannot be deleted; `usb` is reserved as a remote
+  source name.
+- Removing a remote source is staged like any other config change. Applying the
+  removal (Finish) deletes the local photo files and index rows attributed to
+  that source and removes their hashes from the dedup set, so re-adding the
+  source can import them again. Revert and leaving without applying keep the
+  photos.
 - `GET /api/sources` and `GET /api/status` redact sensitive parameter values
   (`access_token`, `api_key`, `refresh_token`, `client_id`, `client_secret`,
   `app_key`, `app_secret`, `service_account_json`) as `"***"`. Staging,
@@ -299,9 +314,9 @@ Routes:
 | `/api/sources/dropbox` | POST | Stage a Dropbox source |
 | `/api/sources/google-drive` | POST | Stage a Google Drive source |
 | `/api/sources/<name>` | DELETE / POST | Remove a staged source |
-| `/api/status` | GET | Staged sources plus `sync-status.json` (credentials redacted) |
+| `/api/status` | GET | Staged sources, USB photo count/status, plus `sync-status.json` (credentials redacted) |
 | `/api/revert` | POST | Restore staged sources to the saved list |
-| `/api/finish` | POST | Validate, save, and stop the server; 400 on invalid input or no sources, 500 on save failure |
+| `/api/finish` | POST | Validate, save, remove deleted sources' photos, and stop the server; 400 on invalid input or no active sources, 500 on save/removal failure |
 
 Browser source form posts receive `303` redirects, the finish form returns an
 HTML success page, and JSON requests receive JSON. Invalid input returns an HTML
@@ -399,9 +414,13 @@ risk of a lost `READY`.
 
 ### 2.3 Index Format — CSV with Circular Buffer via Filename
 
-**Decision:** One CSV line per photo: `path,original_name,hash`. The filename
-encodes metadata: `index-<start_line>-<valid_count>.csv`. Logical deletion
-increments `start_line`; compaction rewrites the file when ghosts exceed 50%.
+**Decision:** One CSV line per photo: `path,original_name,hash,source`. The
+filename encodes metadata: `index-<start_line>-<valid_count>.csv`. Logical
+deletion increments `start_line`; compaction rewrites the file when ghosts
+exceed 50%. `source` is `usb` for USB/local imports or the remote source name.
+Legacy 3-field rows (`path,original_name,hash`) still parse with an empty,
+untracked source. Removing a source rewrites the index compacted and deletes
+its files.
 
 Fields containing a comma or quote are CSV-quoted with doubled quotes. Embedded
 `\r`/`\n` are replaced with spaces (with a warning) because the reader is
@@ -564,7 +583,8 @@ indefinitely. The display app already tolerates disconnects.
 ### 3.4 File Formats
 
 - **Config:** TOML.
-- **Index:** CSV, fields `path,original_name,hash`; metadata in the filename.
+- **Index:** CSV, fields `path,original_name,hash,source`; metadata in the
+  filename. Legacy 3-field rows are accepted with an empty source.
 - **Photos:** `photos_dir/YYYY/MM/DD/DDDDD_<original_name>.jpg`, where `DDDDD` is
   the CSV line index and the date comes from the source file's mtime (UTC).
 - **Sync cursors:** `photos_dir/sync-cursors.json`,

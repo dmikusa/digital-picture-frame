@@ -16,7 +16,8 @@
 
 ### Change the index format
 
-1. Update `PhotoRecord` in `src/index.rs`.
-2. Update `parse_csv_line()`.
+1. Update `PhotoRecord` in `src/index.rs` (include the source field).
+2. Update `parse_csv_line()` and keep accepting legacy 3-field rows.
 3. Remember: additions must be append-only to preserve line offsets.
-4. Update tests.
+4. Pass the source through `import_single_photo()` / `IndexWriter::append()`.
+5. Update tests.

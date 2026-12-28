@@ -14,19 +14,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+/// Source key for photos imported through the USB/local-directory pipeline.
+/// All USB drives share this single source.
+pub const USB_SOURCE: &str = "usb";
+
 /// A record in the photo index CSV.
-/// Format: path,original_name,hash
+/// Format: path,original_name,hash,source
+///
+/// Legacy 3-field rows (`path,original_name,hash`) are still accepted; their
+/// `source` stays empty because provenance was not recorded before tracking was
+/// added.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhotoRecord {
     pub path: String,
     pub original_name: String,
     pub hash: u64,
+    pub source: String,
     pub line_number: usize,
+}
+
+/// Summary returned after removing all photos attributed to a source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceRemoval {
+    pub removed: usize,
+    pub hashes: Vec<u64>,
 }
 
 /// Parsed metadata from an index filename like `index-0-150.csv`.
@@ -213,9 +229,15 @@ impl IndexWriter {
         })
     }
 
-    pub fn append(&mut self, path: &str, original_name: &str, hash: u64) -> io::Result<usize> {
+    pub fn append(
+        &mut self,
+        path: &str,
+        original_name: &str,
+        hash: u64,
+        source: &str,
+    ) -> io::Result<usize> {
         let line_number = self.metadata.total_lines();
-        let line = encode_csv_record(path, original_name, hash);
+        let line = encode_csv_record(path, original_name, hash, source);
         self.file.write_all(line.as_bytes())?;
         self.file.flush()?;
         self.metadata.valid_count += 1;
@@ -276,15 +298,18 @@ fn sanitize_csv_field(field: &str) -> String {
     }
 }
 
-/// Encode one `path,original_name,hash` record (including the trailing newline).
-fn encode_csv_record(path: &str, original_name: &str, hash: u64) -> String {
+/// Encode one `path,original_name,hash,source` record (including the trailing
+/// newline).
+fn encode_csv_record(path: &str, original_name: &str, hash: u64, source: &str) -> String {
     let path = sanitize_csv_field(path);
     let original_name = sanitize_csv_field(original_name);
+    let source = sanitize_csv_field(source);
     format!(
-        "{},{},{}\n",
+        "{},{},{},{}\n",
         encode_csv_field(&path),
         encode_csv_field(&original_name),
-        hash
+        hash,
+        encode_csv_field(&source)
     )
 }
 
@@ -332,10 +357,11 @@ fn decode_csv_line(line: &str) -> Option<Vec<String>> {
     Some(fields)
 }
 
-/// Parse a single CSV line into a PhotoRecord.
+/// Parse a single CSV line into a PhotoRecord. Legacy 3-field rows omit the
+/// source and are read with an empty source.
 fn parse_csv_line(line: &str, line_number: usize) -> Option<PhotoRecord> {
     let fields = decode_csv_line(line)?;
-    if fields.len() != 3 {
+    if fields.len() != 3 && fields.len() != 4 {
         return None;
     }
     let hash = fields[2].parse().ok()?;
@@ -343,6 +369,7 @@ fn parse_csv_line(line: &str, line_number: usize) -> Option<PhotoRecord> {
         path: fields[0].clone(),
         original_name: fields[1].clone(),
         hash,
+        source: fields.get(3).cloned().unwrap_or_default(),
         line_number,
     })
 }
@@ -459,6 +486,111 @@ pub fn delete_oldest(
     }
 
     Ok((new_metadata, deleted))
+}
+
+/// Count valid index records attributed to `source`.
+///
+/// A missing index means there are no photos. Malformed lines are ignored, just
+/// as they are by the display reader.
+pub fn count_photos_by_source(dir: &Path, source: &str) -> io::Result<usize> {
+    let Some((path, metadata)) = find_index_file(dir) else {
+        return Ok(0);
+    };
+    let mut reader = IndexReader::open(&path, metadata)?;
+    let mut count = 0;
+    while let Some(record) = reader.next_record()? {
+        if record.source == source {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Count valid index records grouped by their recorded source. Legacy rows
+/// with an empty source are included under `""`.
+pub fn count_photos_by_all_sources(dir: &Path) -> io::Result<HashMap<String, usize>> {
+    let Some((path, metadata)) = find_index_file(dir) else {
+        return Ok(HashMap::new());
+    };
+    let mut reader = IndexReader::open(&path, metadata)?;
+    let mut counts = HashMap::new();
+    while let Some(record) = reader.next_record()? {
+        *counts.entry(record.source).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+/// Remove every valid record attributed to `source` and delete its stored file.
+///
+/// The index is rewritten atomically with compacted metadata (`start_line = 0`)
+/// so the removed rows do not linger as ghosts and the remaining line offsets
+/// stay valid. Files are deleted only after the rewritten index is in place.
+pub fn remove_photos_by_source(dir: &Path, source: &str) -> io::Result<SourceRemoval> {
+    if source.is_empty() {
+        // Never remove legacy/untracked rows by accident.
+        return Ok(SourceRemoval::default());
+    }
+
+    let Some((old_path, metadata)) = find_index_file(dir) else {
+        return Ok(SourceRemoval::default());
+    };
+
+    let old_file = File::open(&old_path)?;
+    let old_reader = BufReader::new(old_file);
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut files_to_delete: Vec<PathBuf> = Vec::new();
+    let mut hashes: Vec<u64> = Vec::new();
+    let valid_end = metadata.total_lines();
+
+    for (line_number, line) in old_reader.lines().enumerate() {
+        let line = line?;
+        if line_number < metadata.start_line || line_number >= valid_end {
+            continue;
+        }
+
+        match parse_csv_line(&line, line_number) {
+            Some(record) if record.source == source => {
+                files_to_delete.push(PathBuf::from(&record.path));
+                hashes.push(record.hash);
+            }
+            _ => kept_lines.push(line),
+        }
+    }
+
+    let new_metadata = IndexMetadata {
+        start_line: 0,
+        valid_count: kept_lines.len(),
+    };
+    let tmp_path = dir.join(format!("{}.tmp", build_index_filename(&new_metadata)));
+    let final_path = dir.join(build_index_filename(&new_metadata));
+
+    {
+        let mut new_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        for line in &kept_lines {
+            writeln!(new_file, "{line}")?;
+        }
+        new_file.flush()?;
+    }
+
+    fs::rename(&tmp_path, &final_path)?;
+    if old_path != final_path && old_path.exists() {
+        fs::remove_file(&old_path)?;
+    }
+
+    for path in &files_to_delete {
+        if path.exists() {
+            if let Err(e) = fs::remove_file(path) {
+                log::warn!("Failed to delete {}: {}", path.display(), e);
+            }
+        }
+    }
+
+    let removed = hashes.len();
+    Ok(SourceRemoval { removed, hashes })
 }
 
 /// Initialize or open an existing index in the given directory.
@@ -589,8 +721,12 @@ mod tests {
             valid_count: 0,
         };
         let mut writer = IndexWriter::open(tmpdir.path(), meta).unwrap();
-        writer.append("/photos/00001_a.jpg", "a.jpg", 100).unwrap();
-        writer.append("/photos/00002_b.jpg", "b.jpg", 200).unwrap();
+        writer
+            .append("/photos/00001_a.jpg", "a.jpg", 100, USB_SOURCE)
+            .unwrap();
+        writer
+            .append("/photos/00002_b.jpg", "b.jpg", 200, USB_SOURCE)
+            .unwrap();
         drop(writer);
 
         // File remains with original name since we didn't call sync_metadata
@@ -683,7 +819,7 @@ mod tests {
         let path = "/photos/00001_we,ird \"quoted\" \\ name.jpg";
         let name = "we,ird \"quoted\" \\ name.jpg";
 
-        let encoded = encode_csv_record(path, name, 4242);
+        let encoded = encode_csv_record(path, name, 4242, USB_SOURCE);
         assert!(encoded.ends_with('\n'));
         assert!(encoded.contains("\"\""), "embedded quotes must be doubled");
 
@@ -691,6 +827,7 @@ mod tests {
         assert_eq!(record.path, path);
         assert_eq!(record.original_name, name);
         assert_eq!(record.hash, 4242);
+        assert_eq!(record.source, USB_SOURCE);
         assert_eq!(record.line_number, 7);
     }
 
@@ -705,7 +842,7 @@ mod tests {
             valid_count: 0,
         };
         let mut writer = IndexWriter::open(tmpdir.path(), meta).unwrap();
-        writer.append(path, name, 99).unwrap();
+        writer.append(path, name, 99, "My Dropbox").unwrap();
         drop(writer);
 
         let read_path = tmpdir.path().join("index-0-0.csv");
@@ -718,6 +855,7 @@ mod tests {
         assert_eq!(record.path, path);
         assert_eq!(record.original_name, name);
         assert_eq!(record.hash, 99);
+        assert_eq!(record.source, "My Dropbox");
         assert!(reader.next_record().unwrap().is_none());
     }
 
@@ -727,6 +865,7 @@ mod tests {
         assert_eq!(record.path, "/photos/00001_test.jpg");
         assert_eq!(record.original_name, "test.jpg");
         assert_eq!(record.hash, 12345);
+        assert_eq!(record.source, "", "legacy rows have no tracked source");
     }
 
     #[test]
@@ -780,9 +919,11 @@ mod tests {
         };
         let mut writer = IndexWriter::open(tmpdir.path(), meta).unwrap();
         writer
-            .append("/photos/00001_evil.jpg", "evil\nname\r.jpg", 7)
+            .append("/photos/00001_evil.jpg", "evil\nname\r.jpg", 7, USB_SOURCE)
             .unwrap();
-        writer.append("/photos/00002_ok.jpg", "ok.jpg", 8).unwrap();
+        writer
+            .append("/photos/00002_ok.jpg", "ok.jpg", 8, USB_SOURCE)
+            .unwrap();
         drop(writer);
 
         let read_path = tmpdir.path().join("index-0-0.csv");
@@ -807,8 +948,18 @@ mod tests {
         let tmpdir = tempfile::tempdir().unwrap();
         let path = tmpdir.path().join("index-0-2.csv");
         let mut file = File::create(&path).unwrap();
-        write!(file, "{}", encode_csv_record("/a,b.jpg", "a,b.jpg", 100)).unwrap();
-        write!(file, "{}", encode_csv_record("/c.jpg", "c.jpg", 200)).unwrap();
+        write!(
+            file,
+            "{}",
+            encode_csv_record("/a,b.jpg", "a,b.jpg", 100, USB_SOURCE)
+        )
+        .unwrap();
+        write!(
+            file,
+            "{}",
+            encode_csv_record("/c.jpg", "c.jpg", 200, "Drive")
+        )
+        .unwrap();
 
         let meta = IndexMetadata {
             start_line: 0,
@@ -825,7 +976,12 @@ mod tests {
         let path = tmpdir.path().join("index-1-1.csv");
         let mut file = File::create(&path).unwrap();
         writeln!(file, "old,old.jpg,1").unwrap();
-        write!(file, "{}", encode_csv_record("/a,b.jpg", "a,b.jpg", 2)).unwrap();
+        write!(
+            file,
+            "{}",
+            encode_csv_record("/a,b.jpg", "a,b.jpg", 2, "Drive")
+        )
+        .unwrap();
 
         let meta = IndexMetadata {
             start_line: 1,
@@ -840,5 +996,103 @@ mod tests {
         let record = reader.next_record().unwrap().unwrap();
         assert_eq!(record.path, "/a,b.jpg");
         assert_eq!(record.original_name, "a,b.jpg");
+        assert_eq!(record.source, "Drive");
+    }
+    #[test]
+    fn test_source_tracking_round_trip_and_counts() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let meta = IndexMetadata {
+            start_line: 0,
+            valid_count: 0,
+        };
+        let mut writer = IndexWriter::open(tmpdir.path(), meta).unwrap();
+        writer
+            .append("/photos/1_usb.jpg", "usb.jpg", 1, USB_SOURCE)
+            .unwrap();
+        writer.sync_metadata().unwrap();
+        writer
+            .append("/photos/2_drive.jpg", "drive.jpg", 2, "My Dropbox")
+            .unwrap();
+        writer.sync_metadata().unwrap();
+        writer
+            .append("/photos/3_usb.jpg", "usb2.jpg", 3, USB_SOURCE)
+            .unwrap();
+        writer.sync_metadata().unwrap();
+        drop(writer);
+
+        assert_eq!(
+            count_photos_by_source(tmpdir.path(), USB_SOURCE).unwrap(),
+            2
+        );
+        assert_eq!(
+            count_photos_by_source(tmpdir.path(), "My Dropbox").unwrap(),
+            1
+        );
+        let all = count_photos_by_all_sources(tmpdir.path()).unwrap();
+        assert_eq!(all.get(USB_SOURCE), Some(&2));
+        assert_eq!(all.get("My Dropbox"), Some(&1));
+    }
+
+    #[test]
+    fn test_remove_photos_by_source_deletes_only_that_source() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let usb1 = tmpdir.path().join("1_usb.jpg");
+        let drive = tmpdir.path().join("2_drive.jpg");
+        let usb2 = tmpdir.path().join("3_usb.jpg");
+        let legacy = tmpdir.path().join("4_legacy.jpg");
+        for path in [&usb1, &drive, &usb2, &legacy] {
+            File::create(path).unwrap();
+        }
+
+        // Include a ghost line and a legacy 3-field line to verify both are
+        // handled correctly.
+        let path = tmpdir.path().join("index-1-4.csv");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "ghost.jpg,ghost.jpg,999").unwrap();
+        writeln!(file, "{},usb1.jpg,1,usb", usb1.display()).unwrap();
+        writeln!(file, "{},drive.jpg,2,My Dropbox", drive.display()).unwrap();
+        writeln!(file, "{},usb2.jpg,3,usb", usb2.display()).unwrap();
+        writeln!(file, "{},legacy.jpg,4", legacy.display()).unwrap();
+        drop(file);
+
+        let removal = remove_photos_by_source(tmpdir.path(), USB_SOURCE).unwrap();
+        assert_eq!(removal.removed, 2);
+        assert_eq!(removal.hashes, vec![1, 3]);
+        assert!(!usb1.exists());
+        assert!(!usb2.exists());
+        assert!(drive.exists(), "other sources must be kept");
+        assert!(legacy.exists(), "legacy rows must be kept");
+
+        let (index_path, meta) = init_index(tmpdir.path()).unwrap();
+        assert_eq!(index_path, tmpdir.path().join("index-0-2.csv"));
+        assert_eq!(meta.start_line, 0);
+        assert_eq!(meta.valid_count, 2);
+        let mut reader = IndexReader::open(&index_path, meta).unwrap();
+        let drive_record = reader.next_record().unwrap().unwrap();
+        assert_eq!(drive_record.source, "My Dropbox");
+        let legacy_record = reader.next_record().unwrap().unwrap();
+        assert_eq!(legacy_record.source, "");
+        assert!(reader.next_record().unwrap().is_none());
+        assert_eq!(
+            count_photos_by_source(tmpdir.path(), USB_SOURCE).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_remove_photos_by_source_does_not_remove_legacy_rows() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let legacy = tmpdir.path().join("legacy.jpg");
+        File::create(&legacy).unwrap();
+        let path = tmpdir.path().join("index-0-1.csv");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{},legacy.jpg,4", legacy.display()).unwrap();
+        drop(file);
+
+        let removal = remove_photos_by_source(tmpdir.path(), "").unwrap();
+        assert_eq!(removal.removed, 0);
+        assert!(legacy.exists());
+        let (_path, meta) = init_index(tmpdir.path()).unwrap();
+        assert_eq!(meta.valid_count, 1);
     }
 }
