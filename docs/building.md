@@ -14,6 +14,7 @@ make test-c       # C build + lint in a container
 make clean        # Clean everything
 make run-display  # Runs the C display app
 make run-manager  # Runs the Rust manager app
+make dev-ui       # Runs the config-mode admin UI locally on loopback
 make setup-debian # Install build/runtime dependencies on Debian
 make setup-cargo  # Install required cargo plugins (cargo-deb)
 ```

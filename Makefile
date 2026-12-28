@@ -60,7 +60,7 @@ SEQUENCE ?=
 ARCH ?= arm64
 UPDATE_OUT ?= dist/update
 
-.PHONY: all c rust deb update-bundle test test-rust test-c build-c-container clean install run-display run-manager setup-debian setup-cargo font
+.PHONY: all c rust deb update-bundle test test-rust test-c build-c-container clean install run-display run-manager dev-ui setup-debian setup-cargo font
 
 all: font c rust
 
@@ -122,6 +122,10 @@ run-manager: rust
 
 run-display: c
 	cd c && ./photo-frame-display
+
+# Run only the config-mode admin UI locally on loopback (no display/USB/sync).
+dev-ui: font
+	cargo run --example dev_admin
 
 setup-debian:
 	apt-get update

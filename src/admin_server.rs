@@ -141,6 +141,9 @@ struct FinishTemplate;
 pub struct AdminServer {
     port: u16,
     password: String,
+    /// Address the HTTP server binds to. Config mode listens on all interfaces;
+    /// the local dev harness narrows this to loopback.
+    bind_addr: String,
     staged_sources: Arc<Mutex<Vec<RemoteSourceConfig>>>,
     finished: Arc<AtomicBool>,
     last_request: Arc<Mutex<Instant>>,
@@ -158,12 +161,20 @@ impl AdminServer {
         Ok(AdminServer {
             port,
             password,
+            bind_addr: "0.0.0.0".to_string(),
             staged_sources: Arc::new(Mutex::new(staged_sources)),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: None,
             save_target: None,
         })
+    }
+
+    /// Bind the admin server to a specific address instead of `0.0.0.0`.
+    /// Used by the local dev UI so it is only reachable on loopback.
+    pub fn with_bind_addr(mut self, addr: impl Into<String>) -> Self {
+        self.bind_addr = addr.into();
+        self
     }
 
     /// Point `/api/status` at the scheduler's `sync-status.json`. Without this,
@@ -205,7 +216,8 @@ impl AdminServer {
     }
 
     pub fn run(&self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
-        let server = Server::http(format!("0.0.0.0:{}", self.port)).map_err(io::Error::other)?;
+        let server =
+            Server::http(format!("{}:{}", self.bind_addr, self.port)).map_err(io::Error::other)?;
 
         let timeout = std::time::Duration::from_millis(500);
 
@@ -978,6 +990,15 @@ mod tests {
     }
 
     #[test]
+    fn test_with_bind_addr_defaults_to_all_interfaces_and_can_be_overridden() {
+        let server = AdminServer::new(String::new(), Vec::new()).unwrap();
+        assert_eq!(server.bind_addr, "0.0.0.0");
+
+        let server = server.with_bind_addr("127.0.0.1");
+        assert_eq!(server.bind_addr, "127.0.0.1");
+    }
+
+    #[test]
     fn test_validate_allows_empty_list() {
         // Removing every source is a supported action.
         assert!(validate_sources(&[]).is_ok());
@@ -1253,6 +1274,7 @@ mod tests {
         let server = AdminServer {
             port: 0,
             password: String::new(),
+            bind_addr: "0.0.0.0".to_string(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
@@ -1287,6 +1309,7 @@ mod tests {
         let server = AdminServer {
             port: 0,
             password: String::new(),
+            bind_addr: "0.0.0.0".to_string(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),

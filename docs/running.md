@@ -15,6 +15,22 @@ Here's what the make commands are doing:
 ./photo-frame-manager --import-dir /path/to/photos /path/to/config.toml
 ```
 
+## Local admin UI development
+
+To step through the config-mode web UI without the display app, USB watcher, or
+remote sync scheduler:
+
+```bash
+make dev-ui
+# or: cargo run --example dev_admin
+```
+
+This starts the admin server on loopback (`127.0.0.1`, first free port in
+8100–8199), prints a generated password, and starts with a clean throwaway
+config under `target/dev-admin/`. Applying changes saves
+`target/dev-admin/config.toml` and stops the server, matching real config mode;
+rerun the command to start a fresh session.
+
 ## Logs
 
 All application logs are written to `/tmp/photo-frame.log` by the built-in
