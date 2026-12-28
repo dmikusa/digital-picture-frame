@@ -1,6 +1,5 @@
 [Unit]
 Description=Photo Frame DRM Display
-After=multi-user.target
 
 [Service]
 Type=simple
