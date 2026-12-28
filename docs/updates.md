@@ -108,8 +108,10 @@ not list them.
 | `min_version` | Optional. Refuse if the installed `current` is older than this. `null` means no minimum. |
 | `files[]` | Every installed file with its relative path and SHA-256. |
 
-There is no `product`, `size`, or `mode` field. The extractor sets modes: files
-under `bin/` become `0755`, everything else becomes `0644`.
+There is no `product`, `size`, or `mode` field. The extractor sets the release
+directory and its subdirectories to `0755` so the unprivileged service user can
+execute them, files under `bin/` become `0755`, and everything else becomes
+`0644`.
 
 The `.sha256` file is standard `sha256sum` output. Note the two spaces between
 the digest and the file name:

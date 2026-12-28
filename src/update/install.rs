@@ -227,6 +227,16 @@ pub fn install(options: &InstallOptions) -> Result<InstallReport> {
     let releases = paths.releases_dir();
     fs::create_dir_all(&releases)
         .map_err(|e| UpdateError::Io(format!("failed to create {}: {}", releases.display(), e)))?;
+    // Extraction keeps its root at 0700 while it is under `.staging`; the
+    // final release directory must be traversable by the unprivileged service
+    // user once it is active.
+    fs::set_permissions(&extract_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
+        UpdateError::Io(format!(
+            "failed to set mode on release directory {}: {}",
+            extract_path.display(),
+            e
+        ))
+    })?;
     let mut release_guard = CleanupDir::new(release_dir.clone());
     fs::rename(&extract_path, &release_dir).map_err(|e| {
         UpdateError::Io(format!(
@@ -1471,6 +1481,12 @@ mod tests {
         .mode()
             & 0o777;
         assert_eq!(mode, 0o755);
+        let release_mode = fs::metadata(env.paths.release_dir("0.2.1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(release_mode, 0o755);
 
         let state = State::load(&env.paths.state_file()).unwrap();
         assert_eq!(state.current.as_deref(), Some("0.2.1"));
