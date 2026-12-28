@@ -146,7 +146,7 @@ CSV index: `usb` for USB drives (and `--import-dir` local imports), or the
 configured remote source name. Existing 3-field index rows remain readable but
 have no tracked source.
 
-The built-in **USB** source appears on the Home and Sources pages. It is
+The built-in **USB** source appears on the Sources page. It is
 **Active** when at least one `usb` photo is in the index and **Not setup**
 otherwise. The Sources page shows the number of USB photos and, when there are
 none, instructions for adding photos from a USB drive. All USB drives share that

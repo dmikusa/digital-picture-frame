@@ -283,7 +283,7 @@ idle timeout) and on shutdown.
   either way the server keeps running with `finished` false so the user can fix
   the problem and retry. Leaving config mode without finishing writes nothing,
   and leaving after a successful finish does not write the file a second time.
-- The built-in **USB** source is always shown on Home and Sources. It is
+- The built-in **USB** source is always shown on Sources. It is
   **Active** when the index contains at least one `usb`-sourced photo and
   **Not setup** otherwise. Sources shows the USB photo count; when there are
   none it shows instructions for inserting a USB drive. USB is not a

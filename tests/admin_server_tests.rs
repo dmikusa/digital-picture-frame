@@ -1621,26 +1621,30 @@ fn write_photo_index(photos_dir: &std::path::Path, entries: &[(&str, u64, &str)]
 fn usb_source_always_appears_and_shows_instructions_when_empty() {
     let s = TestServer::start();
 
-    for path in ["/", "/sources"] {
-        let page = s.get(path).text().expect("read page");
-        assert!(
-            page.contains("<h2>USB</h2>"),
-            "{path} must show USB: {page}"
-        );
-        assert!(page.contains("Type: USB"), "{path} must label USB: {page}");
-        assert!(
-            page.contains("Not setup"),
-            "{path} must mark USB not setup when empty: {page}"
-        );
-        assert!(
-            page.contains("0 photo(s) imported from USB"),
-            "{path} must show the USB photo count: {page}"
-        );
-        assert!(
-            page.contains("insert a USB drive"),
-            "{path} must explain how to add USB photos: {page}"
-        );
-    }
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("<h2>USB</h2>"),
+        "sources must show USB: {page}"
+    );
+    assert!(page.contains("Type: USB"), "sources must label USB: {page}");
+    assert!(
+        page.contains("Not setup"),
+        "sources must mark USB not setup when empty: {page}"
+    );
+    assert!(
+        page.contains("0 photo(s) imported from USB"),
+        "sources must show the USB photo count: {page}"
+    );
+    assert!(
+        page.contains("insert a USB drive"),
+        "sources must explain how to add USB photos: {page}"
+    );
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("<h2>USB</h2>"),
+        "home page must not repeat the USB section: {home}"
+    );
 
     let status: serde_json::Value =
         serde_json::from_str(&s.get("/api/status").text().expect("read status"))
@@ -1663,21 +1667,25 @@ fn usb_source_shows_photo_count_when_active() {
     let dedup = Arc::new(Mutex::new(HashSet::from([1, 2])));
     let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
 
-    for path in ["/", "/sources"] {
-        let page = s.get(path).text().expect("read page");
-        assert!(
-            page.contains("Active"),
-            "{path} must mark an active USB source: {page}"
-        );
-        assert!(
-            page.contains("1 photo(s) imported from USB"),
-            "{path} must show the USB photo count: {page}"
-        );
-        assert!(
-            !page.contains("Not setup"),
-            "{path} must not mark an active USB source not setup: {page}"
-        );
-    }
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("Active"),
+        "sources must mark an active USB source: {page}"
+    );
+    assert!(
+        page.contains("1 photo(s) imported from USB"),
+        "sources must show the USB photo count: {page}"
+    );
+    assert!(
+        !page.contains("Not setup"),
+        "sources must not mark an active USB source not setup: {page}"
+    );
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains("<h2>USB</h2>"),
+        "home page must not repeat the USB section: {home}"
+    );
 
     let status: serde_json::Value =
         serde_json::from_str(&s.get("/api/status").text().expect("read status"))

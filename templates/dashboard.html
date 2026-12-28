@@ -8,23 +8,6 @@
     <p>Welcome to the Photo Frame Manager. There are presently no sources for photos configured, please go to the Sources tab and add one, or insert a USB drive with photos.</p>
 </div>
 {% endif %}
-<div class="card">
-    <div class="row">
-        <div>
-            <h2>USB</h2>
-            <p class="muted">Type: USB</p>
-        </div>
-        {% if usb_photo_count > 0 %}
-        <span>Active</span>
-        {% else %}
-        <span class="muted">Not setup</span>
-        {% endif %}
-    </div>
-    <p>{{ usb_photo_count }} photo(s) imported from USB.</p>
-    {% if usb_photo_count == 0 %}
-    <p class="muted">To add photos, insert a USB drive containing JPEG or HEIC photos into the frame. Photos are imported automatically; you can remove the drive when the import finishes.</p>
-    {% endif %}
-</div>
 {% if !sources.is_empty() %}
 <div class="card">
     <h2>Configured Sources</h2>
