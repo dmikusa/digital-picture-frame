@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use crate::admin_server::AUTH_USERNAME;
 use crate::config::Config;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
 use qrcode::QrCode;
@@ -76,7 +77,7 @@ pub(crate) struct ConfigScreenLayout {
     pub font_size: f32,
     pub footer_font_size: f32,
     /// Baseline of each instruction line, top to bottom.
-    pub baselines: [f32; 3],
+    pub baselines: [f32; 4],
     pub footer_baseline: f32,
     /// Distance between instruction line baselines.
     #[allow(dead_code)] // exercised by the layout tests
@@ -129,6 +130,7 @@ fn compute_layout(
             first_baseline,
             first_baseline + line_height,
             first_baseline + line_height * 2.0,
+            first_baseline + line_height * 3.0,
         ],
         footer_baseline: height as f32 - FOOTER_BASELINE_MARGIN,
         line_height,
@@ -278,21 +280,22 @@ pub fn generate_qr_jpeg(url: &str, width: u32, height: u32) -> Result<Vec<u8>, S
 /// The LAN address is used as the primary URL so scanning works without an
 /// mDNS resolver. The password is embedded as HTTP basic-auth user info.
 pub(crate) fn qr_url(fallback_ip: &str, port: u16, password: &str) -> String {
-    format!("http://photo-frame:{password}@{fallback_ip}:{port}")
+    format!("http://{AUTH_USERNAME}:{password}@{fallback_ip}:{port}")
 }
 
-/// The three instruction lines drawn below the QR code.
+/// The four instruction lines drawn below the QR code.
 ///
-/// The reachable LAN URL comes first; the mDNS name is only an optional
-/// alternative.
+/// The reachable LAN URL comes first, followed by the login credentials; the
+/// mDNS name is only an optional alternative.
 pub(crate) fn config_screen_lines(
     fallback_ip: &str,
     mdns_host: &str,
     port: u16,
     password: &str,
-) -> [String; 3] {
+) -> [String; 4] {
     [
         format!("http://{fallback_ip}:{port}"),
+        format!("Username: {AUTH_USERNAME}"),
         format!("Password: {password}"),
         format!("Or: http://{mdns_host}:{port} (optional)"),
     ]
@@ -622,8 +625,9 @@ mod tests {
 
         let lines = config_screen_lines(FALLBACK_IP, MDNS_HOST, PORT, PASSWORD);
         assert_eq!(lines[0], "http://192.168.1.5:8147");
-        assert_eq!(lines[1], "Password: abc12345");
-        assert_eq!(lines[2], "Or: http://photo-frame.local:8147 (optional)");
+        assert_eq!(lines[1], "Username: photo-frame");
+        assert_eq!(lines[2], "Password: abc12345");
+        assert_eq!(lines[3], "Or: http://photo-frame.local:8147 (optional)");
     }
 
     #[test]
@@ -799,7 +803,7 @@ mod tests {
                 "first baseline should not drift away from the QR code"
             );
             assert!(
-                layout.footer_baseline > layout.baselines[2] + 2.0 * layout.line_height,
+                layout.footer_baseline > layout.baselines[3] + 2.0 * layout.line_height,
                 "footer should be clearly separated from the instructions"
             );
             assert!(
@@ -816,8 +820,8 @@ mod tests {
             let bands = row_bands(&img);
             assert_eq!(
                 bands.len(),
-                5,
-                "{width}x{height}: expected QR + 3 instruction lines + footer, got {bands:?}"
+                6,
+                "{width}x{height}: expected QR + 4 instruction lines + footer, got {bands:?}"
             );
 
             let (qr_top, qr_bottom) = bands[0];
@@ -854,7 +858,7 @@ mod tests {
             );
 
             // Instruction lines are evenly spaced.
-            for i in 0..2 {
+            for i in 0..3 {
                 let gap = text_bands[i + 1].0 as f32 - text_bands[i].0 as f32;
                 assert!(
                     (gap - layout.line_height).abs() <= 2.0,
@@ -868,11 +872,12 @@ mod tests {
             // Every line's ink lands on the baseline the layout asked for.
             let lines = [
                 format!("http://{FALLBACK_IP}:{PORT}"),
+                format!("Username: {AUTH_USERNAME}"),
                 format!("Password: {PASSWORD}"),
                 format!("Or: http://{MDNS_HOST}:{PORT} (optional)"),
                 "Insert USB to configure (remove to cancel)".to_string(),
             ];
-            for i in 0..3 {
+            for i in 0..4 {
                 let (expected_top, expected_bottom) =
                     expected_ink_rows(&lines[i], layout.baselines[i], layout.font_size, &font);
                 assert!(
@@ -887,20 +892,20 @@ mod tests {
                 );
             }
             let (footer_top, footer_bottom) = expected_ink_rows(
-                &lines[3],
+                &lines[4],
                 layout.footer_baseline,
                 layout.footer_font_size,
                 &font,
             );
             assert!(
-                (text_bands[3].0 as i32 - footer_top as i32).abs() <= 2,
+                (text_bands[4].0 as i32 - footer_top as i32).abs() <= 2,
                 "{width}x{height}: footer starts at {}, expected {footer_top}",
-                text_bands[3].0
+                text_bands[4].0
             );
             assert!(
-                (text_bands[3].1 as i32 - footer_bottom as i32).abs() <= 2,
+                (text_bands[4].1 as i32 - footer_bottom as i32).abs() <= 2,
                 "{width}x{height}: footer ends at {}, expected {footer_bottom}",
-                text_bands[3].1
+                text_bands[4].1
             );
 
             // Text is centered and has margins on both sides.  Side bearings
@@ -919,13 +924,13 @@ mod tests {
             }
 
             // The footer is inside the screen with a real margin below it.
-            let bottom_margin = height as i32 - 1 - text_bands[3].1 as i32;
+            let bottom_margin = height as i32 - 1 - text_bands[4].1 as i32;
             assert!(
                 bottom_margin >= 20,
                 "{width}x{height}: footer only {bottom_margin}px from the bottom"
             );
             assert!(
-                text_bands[3].0 as i32 - text_bands[2].1 as i32 >= 20,
+                text_bands[4].0 as i32 - text_bands[3].1 as i32 >= 20,
                 "{width}x{height}: footer is too close to the instructions"
             );
         }
