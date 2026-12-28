@@ -223,6 +223,7 @@ last_good:  0.2.0
 pending:    none
 sequence:   7
 releases:   3
+audit log:  /var/lib/photo-frame/update/update.log
 current link: /opt/photo-frame/current -> releases/0.2.0
 ```
 
@@ -873,9 +874,7 @@ starts does not leave the device in a half-activated state. Reconnect and read
 
 /var/lib/photo-frame/update/
   state.json                   # root-only, mode 0600
-
-/var/log/photo-frame/
-  update.log                   # append-only, root-only, mode 0600
+  update.log                   # append-only audit log, root-only, mode 0600
 ```
 
 `state.json` looks like this:
@@ -910,8 +909,10 @@ not move `current` back.
 
 ### Audit log
 
-`/var/log/photo-frame/update.log` is the record that survives a reboot. One line
-per install, rollback, or guard action, with whitespace-free fields:
+`/var/lib/photo-frame/update/update.log` holds the install audit trail. It lives
+beside `state.json` on persistent storage rather than under `/var/log`, which may
+be a tmpfs (such as DietPi's RAMlog). One line per install, rollback, or guard
+action, with whitespace-free fields:
 
 ```
 2026-10-26T18:12:03Z action=install from=0.1.0 to=0.2.0 version=0.2.0 sequence=7 key_id=2026-10 source=https://github.com/dmikusa/photo-frame/releases/download/v0.2.0/photo-frame-0.2.0-arm64.tar.gz result=success
@@ -928,7 +929,7 @@ The operational logs stay on tmpfs and are lost on reboot:
 Each app logs its release version in its startup line (the release directory
 name when running from `/opt/photo-frame/releases/<version>`, or the build
 version for local development). This lets you match a restart in the tmpfs logs
-to an install or rollback entry in `/var/log/photo-frame/update.log`.
+to an install or rollback entry in `/var/lib/photo-frame/update/update.log`.
 
 ### Common failures
 
@@ -956,7 +957,7 @@ to an install or rollback entry in `/var/log/photo-frame/update.log`.
 systemctl status photo-frame-update-guard.service
 sudo photo-frame-update status
 sudo cat /var/lib/photo-frame/update/state.json
-sudo tail -n 20 /var/log/photo-frame/update.log
+sudo tail -n 20 /var/lib/photo-frame/update/update.log
 ```
 
 The guard runs after the app units, so it can revert a release that starts but is

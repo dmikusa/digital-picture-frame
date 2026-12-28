@@ -36,7 +36,7 @@ rerun the command to start a fresh session.
 All application logs are written to `/tmp/photo-frame.log` by the built-in
 tmpfs logger. This is an in-memory filesystem — no SD card wear from logging.
 The startup line includes the running release version; installs, rollbacks,
-and guard actions are recorded in `/var/log/photo-frame/update.log` (see
+and guard actions are recorded in `/var/lib/photo-frame/update/update.log` (see
 [updates.md](updates.md#audit-log)).
 
 ```bash

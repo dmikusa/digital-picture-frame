@@ -264,7 +264,6 @@ performs all of this **before** touching the live install:
   .staging/                # root-only, never active
 /var/lib/photo-frame/update/
   state.json               # current, previous, last_good, pending, sequence (0600)
-/var/log/photo-frame/
   update.log               # persistent audit log, root-owned, 0600
 ```
 
@@ -780,7 +779,7 @@ step that can brick the device, so the design must avoid it.
 | Index, cursors, status | Photos partition | Preserved | Preserved |
 | `config.toml` | `/etc/photo-frame/config.toml` | Preserved (never overwritten) | Preserved via state partition |
 | `display.env` | `/etc/photo-frame/display.env` | Preserved (conffile; new keys as `.example`) | Preserved via state partition |
-| Update state + audit | `/var/lib/photo-frame/update/state.json`, `/var/log/photo-frame/update.log` | Preserved | Preserved via state partition |
+| Update state + audit | `/var/lib/photo-frame/update/state.json`, `/var/lib/photo-frame/update/update.log` | Preserved | Preserved via state partition |
 | Hostname | `/etc/hostname` | Preserved (rootfs untouched) | Preserved via state partition / re-applied |
 | Wi-Fi | `/etc/wpa_supplicant` (or DietPi config) | Preserved | Preserved via state partition |
 | SSH identity | `/etc/ssh`, `authorized_keys` | Preserved | Preserved via state partition |
@@ -826,7 +825,7 @@ error: signature key id '2027-04' is not trusted by this build
 
 ### 10.4 Audit log (S4)
 
-`/var/log/photo-frame/update.log`, root-owned, mode 0600, on persistent storage
+`/var/lib/photo-frame/update/update.log`, root-owned, mode 0600, on persistent storage
 (not tmpfs). One line per operation:
 
 ```
@@ -907,7 +906,7 @@ T-E1, T-E4, T-D5, T-D6).
 | P1.6 HTTPS install with required `--sha256`, HTTP and downgrade redirects refused | Network install |
 | P1.7 Baked key list + `keys` command | Trust anchor (S5) |
 | P1.8 Command output and errors on stdout/stderr | UX (M4, S4) |
-| P1.9 Audit log in `/var/log/photo-frame/update.log` | S4 |
+| P1.9 Audit log in `/var/lib/photo-frame/update/update.log` | S4 |
 | P1.10 Key rotation procedure; optional second trusted key | S5 |
 | P1.11 Manual signing workflow + `release-signing` environment | N5, S5 |
 | P1.12 Tests: signature failure, unknown key ID, hash mismatch, traversal, power-loss simulation, revert, wrong arch, downgrade refusal, HTTP refusal | M1–M9 |

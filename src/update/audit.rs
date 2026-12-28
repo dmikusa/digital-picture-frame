@@ -54,8 +54,8 @@ pub fn append_audit(path: &Path, record: &AuditRecord) -> Result<()> {
         fs::create_dir_all(parent).map_err(|e| {
             UpdateError::Io(format!("failed to create {}: {}", parent.display(), e))
         })?;
-        // Best effort: /var/log/photo-frame is root-only in production. Tests
-        // may reuse a temp dir, where this simply succeeds.
+        // Best effort: the update state directory is root-only in production.
+        // Tests may reuse a temp dir, where this simply succeeds.
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
 

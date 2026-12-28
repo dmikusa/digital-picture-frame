@@ -27,7 +27,6 @@ STAGING_DIR="${OPT_ROOT}/.staging"
 CURRENT_LINK="${OPT_ROOT}/current"
 UPDATE_STATE_DIR=/var/lib/photo-frame/update
 UPDATE_STATE_FILE="${UPDATE_STATE_DIR}/state.json"
-UPDATE_LOG_DIR=/var/log/photo-frame
 BIN_DIR=/usr/bin
 SEED_BINARIES=(photo-frame-manager photo-frame-display photo-frame-update)
 
@@ -215,10 +214,9 @@ case "$1" in
       chmod 0600 /etc/photo-frame/config.toml
     fi
 
-    # Update state and the persistent audit log are root-only. The state and
-    # staging directories are created here so the guard unit can rely on them
-    # existing even before the first update.
-    install -d -m 0750 -o root -g root "$UPDATE_LOG_DIR"
+    # Update state and the persistent audit log (which lives beside state.json)
+    # are root-only. The state and staging directories are created here so the
+    # guard unit can rely on them existing even before the first update.
     install -d -m 0700 -o root -g root "$UPDATE_STATE_DIR"
 
     install -d -m 0755 -o root -g root "$OPT_ROOT"
