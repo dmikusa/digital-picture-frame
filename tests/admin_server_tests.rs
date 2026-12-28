@@ -1085,6 +1085,85 @@ fn add_source_page_links_the_service_account_form() {
         page.contains("<a href=\"/sources/google-drive\""),
         "add page must link the public Google Drive form: {page}"
     );
+    assert!(
+        page.contains("<a href=\"/sources/google-photos\""),
+        "add page must link the Google Photos form: {page}"
+    );
+}
+
+#[test]
+fn google_photos_form_and_save_stage_source() {
+    let s = TestServer::start();
+
+    let page = s.get("/sources/google-photos").text().expect("read form");
+    assert!(page.contains("Google Photos"), "form page: {page}");
+    assert!(
+        page.contains("name=\"share_url\""),
+        "form must ask for the share link: {page}"
+    );
+    assert!(
+        page.contains("No sign-in or API key"),
+        "form must explain no auth is required: {page}"
+    );
+
+    let response = s.post_form(
+        "/api/sources/google-photos",
+        &[
+            ("name", "Family Album"),
+            ("share_url", "https://photos.app.goo.gl/RRmoy7iwoJUxorei7"),
+            ("check_interval_seconds", "43200"),
+        ],
+    );
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sources");
+
+    let sources = s.server.take_sources();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name, "Family Album");
+    assert_eq!(sources[0].source_type, "google_photos");
+    assert_eq!(sources[0].check_interval_seconds, 43200);
+    assert_eq!(
+        sources[0].params.get("share_url").map(String::as_str),
+        Some("https://photos.app.goo.gl/RRmoy7iwoJUxorei7")
+    );
+}
+
+#[test]
+fn google_photos_save_rejects_invalid_share_link() {
+    let s = TestServer::start();
+
+    let response = s.post_form(
+        "/api/sources/google-photos",
+        &[
+            ("name", "Bad Album"),
+            ("share_url", "https://example.com/not-google-photos"),
+        ],
+    );
+    assert_eq!(response.status(), 400);
+    assert!(content_type(&response).starts_with("text/html"));
+    let body = response.text().expect("read error page");
+    assert!(body.contains("photos.google.com"), "error page: {body}");
+    assert!(s.server.take_sources().is_empty());
+
+    let json = s.post_json(
+        "/api/sources/google-photos",
+        r#"{"name":"Bad Album","share_url":"not a url"}"#,
+    );
+    assert_eq!(json.status(), 400);
+    assert!(content_type(&json).starts_with("application/json"));
+    assert!(s.server.take_sources().is_empty());
+}
+
+#[test]
+fn finish_rejects_a_google_photos_source_without_share_link() {
+    let s = TestServer::start_with(vec![staged_source("google_photos", "Broken Album", &[])]);
+
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 400);
+    assert!(content_type(&response).starts_with("text/html"));
+    let body = response.text().expect("read error page");
+    assert!(body.contains("share link"), "error page: {body}");
+    assert!(!s.server.finished());
 }
 
 #[test]

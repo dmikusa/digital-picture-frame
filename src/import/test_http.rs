@@ -28,7 +28,15 @@ use tiny_http_fork::{Header, Response, Server, StatusCode};
 
 /// Request headers captured by [`TestServer`]. `tiny_http_fork::Headers` has no
 /// iterator in 0.12.18, so the test server probes a fixed set of names.
-const REQUEST_HEADERS: &[&str] = &["Authorization", "Content-Type", "Accept"];
+const REQUEST_HEADERS: &[&str] = &[
+    "Authorization",
+    "Content-Type",
+    "Accept",
+    "User-Agent",
+    "X-Same-Domain",
+    "Origin",
+    "Referer",
+];
 
 /// A request captured by [`TestServer`].
 #[derive(Clone, Debug)]

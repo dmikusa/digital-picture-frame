@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Google Photos{% endblock %}
+{% block content %}
+<h1>Add Google Photos Source</h1>
+<p class="muted">Requires a public Google Photos album share link. No sign-in or API key is needed. Videos are skipped.</p>
+<form method="post" action="/api/sources/google-photos">
+    <label>Name</label><input name="name" placeholder="Family Album">
+    <label>Share Link</label><input name="share_url" placeholder="https://photos.app.goo.gl/...">
+    <label>Check Interval (seconds)</label><input name="check_interval_seconds" value="86400" type="number">
+    <br><button>Save</button>
+</form>
+{% endblock %}
