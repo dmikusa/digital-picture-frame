@@ -3,6 +3,11 @@
 {% block home_active %}active{% endblock %}
 {% block content %}
 <h1>Photo Frame Setup</h1>
+{% if sources.is_empty() %}
+<div class="card">
+    <p>Welcome to the Photo Frame Manager. There are presently no sources for photos configured, please go to the Sources tab and add one.</p>
+</div>
+{% else %}
 <div class="card">
     <h2>Configured Sources</h2>
     <p>{{ sources.len() }} source(s) configured</p>
@@ -13,6 +18,7 @@
     <p class="muted">Type: {{ source.source_type }}</p>
 </div>
 {% endfor %}
+{% endif %}
 <form method="post" action="/api/finish">
     <button>Finish Setup</button>
 </form>
