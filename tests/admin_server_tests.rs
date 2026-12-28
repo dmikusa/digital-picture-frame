@@ -731,6 +731,50 @@ fn service_account_json() -> String {
 }
 
 #[test]
+fn home_page_with_no_sources_shows_welcome_guidance() {
+    let s = TestServer::start();
+
+    let page = s.get("/").text().expect("read home page");
+    assert!(
+        page.contains("Welcome to the Photo Frame Manager."),
+        "home page must welcome a first-time user: {page}"
+    );
+    assert!(
+        page.contains("go to the Sources tab and add one"),
+        "home page must point to the Sources tab: {page}"
+    );
+    assert!(
+        !page.contains("0 source(s) configured"),
+        "home page must not show a zero-source count: {page}"
+    );
+}
+
+#[test]
+fn navigation_has_no_add_tab_and_sources_keeps_add_source_button() {
+    let s = TestServer::start();
+
+    let home = s.get("/").text().expect("read home page");
+    assert!(
+        !home.contains(">Add</a>"),
+        "home navigation must not have an Add tab: {home}"
+    );
+    assert!(
+        !home.contains("href=\"/sources/add\""),
+        "home page should not link to the add page: {home}"
+    );
+
+    let sources = s.get("/sources").text().expect("read sources page");
+    assert!(
+        !sources.contains(">Add</a>"),
+        "sources navigation must not have an Add tab: {sources}"
+    );
+    assert!(
+        sources.contains("<a href=\"/sources/add\" class=\"btn\">+ Add Source</a>"),
+        "sources page must keep its + Add Source link: {sources}"
+    );
+}
+
+#[test]
 fn add_source_page_links_the_service_account_form() {
     let s = TestServer::start();
 
@@ -746,6 +790,14 @@ fn add_source_page_links_the_service_account_form() {
     assert!(
         !page.contains("/sources/google-drive-oauth"),
         "the old OAuth link must be gone: {page}"
+    );
+    assert!(
+        page.contains("<a href=\"/sources/dropbox\""),
+        "add page must link the Dropbox form: {page}"
+    );
+    assert!(
+        page.contains("<a href=\"/sources/google-drive\""),
+        "add page must link the public Google Drive form: {page}"
     );
 }
 
