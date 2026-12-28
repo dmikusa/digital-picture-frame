@@ -23,9 +23,10 @@
 
 use photo_frame_manager::admin_server::{AdminServer, MAX_BODY_BYTES};
 use photo_frame_manager::config::{AspectRatioMode, Config, RemoteSourceConfig};
+use photo_frame_manager::index;
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
@@ -85,11 +86,11 @@ impl TestServer {
     }
 
     fn start_with(sources: Vec<RemoteSourceConfig>) -> Self {
-        Self::start_full(sources, None, None)
+        Self::start_full(sources, None, None, None)
     }
 
     fn start_with_status(sources: Vec<RemoteSourceConfig>, status_path: Option<PathBuf>) -> Self {
-        Self::start_full(sources, status_path, None)
+        Self::start_full(sources, status_path, None, None)
     }
 
     fn start_with_config_save(
@@ -97,13 +98,22 @@ impl TestServer {
         path: PathBuf,
         base: Config,
     ) -> Self {
-        Self::start_full(sources, None, Some((path, base)))
+        Self::start_full(sources, None, Some((path, base)), None)
+    }
+
+    fn start_with_library(
+        sources: Vec<RemoteSourceConfig>,
+        photos_dir: PathBuf,
+        dedup_set: Arc<Mutex<HashSet<u64>>>,
+    ) -> Self {
+        Self::start_full(sources, None, None, Some((photos_dir, dedup_set)))
     }
 
     fn start_full(
         sources: Vec<RemoteSourceConfig>,
         status_path: Option<PathBuf>,
         save_target: Option<(PathBuf, Config)>,
+        library: Option<(PathBuf, Arc<Mutex<HashSet<u64>>>)>,
     ) -> Self {
         let lock = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut server =
@@ -113,6 +123,9 @@ impl TestServer {
         }
         if let Some((path, base)) = save_target {
             server = server.with_config_save(path, base);
+        }
+        if let Some((photos_dir, dedup_set)) = library {
+            server = server.with_photos_dir(photos_dir).with_dedup_set(dedup_set);
         }
         let server = Arc::new(server);
         let port = server.port();
@@ -1581,4 +1594,246 @@ fn unauthenticated_requests_are_rejected() {
         s.server.take_sources().is_empty(),
         "unauthenticated request must not stage a source"
     );
+}
+
+/// Create placeholder photo files and index records with explicit sources.
+fn write_photo_index(photos_dir: &std::path::Path, entries: &[(&str, u64, &str)]) -> Vec<PathBuf> {
+    std::fs::create_dir_all(photos_dir).unwrap();
+    let meta = index::IndexMetadata {
+        start_line: 0,
+        valid_count: 0,
+    };
+    let mut writer = index::IndexWriter::open(photos_dir, meta).unwrap();
+    let mut paths = Vec::new();
+    for (seq, (name, hash, source)) in entries.iter().enumerate() {
+        let path = photos_dir.join(format!("{seq:05}_{name}"));
+        std::fs::write(&path, b"photo").unwrap();
+        writer
+            .append(&path.to_string_lossy(), name, *hash, source)
+            .unwrap();
+        writer.sync_metadata().unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+#[test]
+fn usb_source_always_appears_and_shows_instructions_when_empty() {
+    let s = TestServer::start();
+
+    for path in ["/", "/sources"] {
+        let page = s.get(path).text().expect("read page");
+        assert!(
+            page.contains("<h2>USB</h2>"),
+            "{path} must show USB: {page}"
+        );
+        assert!(page.contains("Type: USB"), "{path} must label USB: {page}");
+        assert!(
+            page.contains("Not setup"),
+            "{path} must mark USB not setup when empty: {page}"
+        );
+        assert!(
+            page.contains("0 photo(s) imported from USB"),
+            "{path} must show the USB photo count: {page}"
+        );
+        assert!(
+            page.contains("insert a USB drive"),
+            "{path} must explain how to add USB photos: {page}"
+        );
+    }
+
+    let status: serde_json::Value =
+        serde_json::from_str(&s.get("/api/status").text().expect("read status"))
+            .expect("valid status JSON");
+    assert_eq!(status["usb"]["active"], false);
+    assert_eq!(status["usb"]["photo_count"], 0);
+}
+
+#[test]
+fn usb_source_shows_photo_count_when_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    write_photo_index(
+        &photos_dir,
+        &[
+            ("one.jpg", 1, index::USB_SOURCE),
+            ("two.jpg", 2, "My Dropbox"),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([1, 2])));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    for path in ["/", "/sources"] {
+        let page = s.get(path).text().expect("read page");
+        assert!(
+            page.contains("Active"),
+            "{path} must mark an active USB source: {page}"
+        );
+        assert!(
+            page.contains("1 photo(s) imported from USB"),
+            "{path} must show the USB photo count: {page}"
+        );
+        assert!(
+            !page.contains("Not setup"),
+            "{path} must not mark an active USB source not setup: {page}"
+        );
+    }
+
+    let status: serde_json::Value =
+        serde_json::from_str(&s.get("/api/status").text().expect("read status"))
+            .expect("valid status JSON");
+    assert_eq!(status["usb"]["active"], true);
+    assert_eq!(status["usb"]["photo_count"], 1);
+}
+
+#[test]
+fn usb_only_frame_can_finish_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    write_photo_index(&photos_dir, &[("from-usb.jpg", 7, index::USB_SOURCE)]);
+    let dedup = Arc::new(Mutex::new(HashSet::from([7])));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        page.contains("Sources After Applying"),
+        "finish page lists active sources: {page}"
+    );
+    assert!(
+        page.contains("USB"),
+        "finish page must list the active USB source: {page}"
+    );
+    assert!(
+        !page.contains("No sources would remain"),
+        "an active USB source counts as a source: {page}"
+    );
+    assert!(
+        !page.contains("disabled>Finish Setup"),
+        "Finish Setup must be enabled when USB photos exist: {page}"
+    );
+
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 200);
+    assert!(s.server.finished());
+}
+
+#[test]
+fn finishing_rejects_empty_remote_sources_when_usb_is_not_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    std::fs::create_dir_all(&photos_dir).unwrap();
+    let dedup = Arc::new(Mutex::new(HashSet::new()));
+    let s = TestServer::start_with_library(Vec::new(), photos_dir, dedup);
+
+    let page = s.get("/finish").text().expect("read finish page");
+    assert!(page.contains("No sources would remain"), "{page}");
+    assert!(
+        page.contains("<button disabled>Finish Setup</button>"),
+        "Finish Setup must be disabled with no active sources: {page}"
+    );
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 400);
+    assert!(!s.server.finished());
+}
+
+#[test]
+fn applying_a_removed_source_deletes_only_its_photos() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    let paths = write_photo_index(
+        &photos_dir,
+        &[
+            ("usb.jpg", 11, index::USB_SOURCE),
+            ("dropbox.jpg", 22, "Dropbox"),
+            ("keep.jpg", 33, "Keep"),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([11, 22, 33])));
+    let s = TestServer::start_with_library(
+        vec![
+            staged_source("dropbox", "Dropbox", &[("access_token", "sl.x")]),
+            staged_source("dropbox", "Keep", &[("access_token", "sl.y")]),
+        ],
+        photos_dir.clone(),
+        dedup.clone(),
+    );
+
+    // Deleting a source only stages the change; local photos stay until Apply.
+    let delete = s.post_empty_form("/api/sources/Dropbox");
+    assert_eq!(delete.status(), 303);
+    assert!(
+        paths[1].exists(),
+        "staged deletion must not remove photos yet"
+    );
+    let finish_page = s.get("/finish").text().expect("read finish page");
+    assert!(
+        finish_page.contains("deletes its locally stored photos"),
+        "finish page must warn about photo deletion: {finish_page}"
+    );
+
+    // Reverting leaves the source and its photos intact.
+    let revert = s.post_empty_form("/api/revert");
+    assert_eq!(revert.status(), 303);
+    assert!(paths[1].exists());
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Dropbox").unwrap(),
+        1
+    );
+
+    // Apply the deletion: only Dropbox photos and hashes disappear.
+    let delete = s.post_empty_form("/api/sources/Dropbox");
+    assert_eq!(delete.status(), 303);
+    let response = s.post_empty_form("/api/finish");
+    assert_eq!(response.status(), 200);
+    assert!(s.server.finished());
+
+    assert!(paths[0].exists(), "USB photo must be kept");
+    assert!(!paths[1].exists(), "removed source photo must be deleted");
+    assert!(paths[2].exists(), "remaining source photo must be kept");
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, index::USB_SOURCE).unwrap(),
+        1
+    );
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Dropbox").unwrap(),
+        0
+    );
+    assert_eq!(
+        index::count_photos_by_source(&photos_dir, "Keep").unwrap(),
+        1
+    );
+    let dedup = dedup.lock().unwrap();
+    assert!(!dedup.contains(&22), "removed photo hash must be dropped");
+    assert!(dedup.contains(&11));
+    assert!(dedup.contains(&33));
+}
+
+#[test]
+fn removing_all_remote_sources_keeps_usb_photos_and_allows_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos_dir = dir.path().join("photos");
+    let paths = write_photo_index(
+        &photos_dir,
+        &[
+            ("drop.jpg", 42, "Dropbox"),
+            ("usb.jpg", 43, index::USB_SOURCE),
+        ],
+    );
+    let dedup = Arc::new(Mutex::new(HashSet::from([42, 43])));
+    let s = TestServer::start_with_library(
+        vec![staged_source(
+            "dropbox",
+            "Dropbox",
+            &[("access_token", "sl.x")],
+        )],
+        photos_dir.clone(),
+        dedup.clone(),
+    );
+
+    assert_eq!(s.post_empty_form("/api/sources/Dropbox").status(), 303);
+    assert_eq!(s.post_empty_form("/api/finish").status(), 200);
+    assert!(!paths[0].exists());
+    assert!(paths[1].exists());
+    assert!(!dedup.lock().unwrap().contains(&42));
+    assert!(dedup.lock().unwrap().contains(&43));
 }

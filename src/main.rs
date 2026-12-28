@@ -292,6 +292,7 @@ fn main() {
     let mode_config = config.clone();
     let mode_config_path = config_path.clone();
     let mode_shutdown = shutdown.clone();
+    let mode_dedup_set = dedup_set.clone();
     let control_socket = config.control_socket_path.clone();
     let _mode_handle = std::thread::spawn(move || {
         if let Err(e) = photo_frame_manager::config_mode::run_config_mode_loop(
@@ -300,6 +301,7 @@ fn main() {
             control_socket,
             mode_shutdown,
             event_rx,
+            mode_dedup_set,
         ) {
             log::error!("Config mode error: {}", e);
         }

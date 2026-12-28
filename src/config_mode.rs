@@ -219,6 +219,9 @@ pub struct ConfigEnvironment {
     server: Option<Arc<AdminServer>>,
     server_handle: Option<JoinHandle<()>>,
     server_shutdown: Arc<AtomicBool>,
+    /// Shared dedup set, handed to the admin server so deleting a source's
+    /// photos also removes their hashes. Tests may leave this empty.
+    dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
     pending_screen: Option<PendingScreen>,
     resume_pending: Option<PendingResume>,
 }
@@ -239,9 +242,17 @@ impl ConfigEnvironment {
             server: None,
             server_handle: None,
             server_shutdown: Arc::new(AtomicBool::new(false)),
+            dedup_set: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pending_screen: None,
             resume_pending: None,
         }
+    }
+
+    /// Share the process-wide dedup set with config mode so the admin server
+    /// can update it when a removed source's photos are deleted.
+    pub fn with_dedup_set(mut self, dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>) -> Self {
+        self.dedup_set = dedup_set;
+        self
     }
 
     /// Enter config mode: start the admin server, write the credentials
@@ -262,6 +273,8 @@ impl ConfigEnvironment {
         let server = Arc::new(
             AdminServer::new(password.clone(), staged_sources)?
                 .with_status_path(status_path)
+                .with_photos_dir(self.config.photos_dir.clone())
+                .with_dedup_set(self.dedup_set.clone())
                 .with_config_save(self.config_path.clone(), self.config.clone()),
         );
         let port = server.port();
@@ -665,6 +678,7 @@ pub fn run_config_mode_loop(
     control_socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
     event_rx: mpsc::Receiver<MountEvent>,
+    dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
 ) -> io::Result<()> {
     let fallback_ip = detect_fallback_ip();
 
@@ -672,7 +686,8 @@ pub fn run_config_mode_loop(
     let valid_count = crate::index::init_index(&config.photos_dir)?.1.valid_count;
     let startup = initial_state(valid_count, !config.remote_sources.is_empty());
 
-    let mut env = ConfigEnvironment::new(config, &control_socket_path, config_path);
+    let mut env =
+        ConfigEnvironment::new(config, &control_socket_path, config_path).with_dedup_set(dedup_set);
 
     match startup {
         StartupState::Slideshow => {

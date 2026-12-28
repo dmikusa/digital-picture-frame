@@ -3,8 +3,25 @@
 {% block sources_active %}active{% endblock %}
 {% block content %}
 <h1>Sources</h1>
+<div class="card">
+    <div class="row">
+        <div>
+            <h2>USB</h2>
+            <p class="muted">Type: USB</p>
+        </div>
+        {% if usb_photo_count > 0 %}
+        <span>Active</span>
+        {% else %}
+        <span class="muted">Not setup</span>
+        {% endif %}
+    </div>
+    <p>{{ usb_photo_count }} photo(s) imported from USB.</p>
+    {% if usb_photo_count == 0 %}
+    <p>To add photos via USB, insert a USB drive containing JPEG or HEIC photos into the frame. Photos are imported automatically; you can remove the drive when the import finishes.</p>
+    {% endif %}
+</div>
 {% if sources.is_empty() %}
-<p class="muted">No sources configured.</p>
+<p class="muted">No remote sources configured.</p>
 {% endif %}
 {% for source in sources %}
 <div class="card">
@@ -20,5 +37,5 @@
 </div>
 {% endfor %}
 <a href="/sources/add" class="btn">+ Add Source</a>
-<p class="muted" style="margin-top:12px">Source changes are not saved until you apply them on the Finish tab.</p>
+<p class="muted" style="margin-top:12px">Source changes are not saved until you apply them on the Finish tab. Removing a source deletes its locally stored photos when applied.</p>
 {% endblock %}

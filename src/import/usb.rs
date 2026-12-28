@@ -306,7 +306,14 @@ pub fn import_from_directory(
     let mut failed = 0;
 
     for photo_path in scan.images {
-        match import_single_photo(&photo_path, photos_dir, index_dir, dedup_set, config) {
+        match import_single_photo(
+            &photo_path,
+            photos_dir,
+            index_dir,
+            dedup_set,
+            config,
+            index::USB_SOURCE,
+        ) {
             Ok(true) => imported += 1,
             Ok(false) => duplicates += 1,
             Err(e) => {
@@ -419,6 +426,7 @@ pub(crate) fn import_single_photo(
     index_dir: &Path,
     dedup_set: &Arc<Mutex<HashSet<u64>>>,
     config: &Config,
+    source: &str,
 ) -> io::Result<bool> {
     // Hold the import lock for the whole operation: dedup check, conversion,
     // rotation, index append, and dedup insert. Scanning happens before this is
@@ -473,7 +481,7 @@ pub(crate) fn import_single_photo(
     // before the conversion may be stale even though `total_lines` is stable.
     let (_index_path, meta) = index::init_index(index_dir)?;
     let mut writer = IndexWriter::open(index_dir, meta)?;
-    let line_number = writer.append(&dest_path.to_string_lossy(), &original_name, hash)?;
+    let line_number = writer.append(&dest_path.to_string_lossy(), &original_name, hash, source)?;
     writer.sync_metadata()?;
 
     // Add to dedup set
@@ -674,6 +682,25 @@ where
             }
         }
     }
+}
+
+/// Remove all locally stored photos attributed to `source`, updating the
+/// shared dedup set under the process-wide import lock so those photos can be
+/// imported again later.
+pub(crate) fn remove_source_photos(
+    photos_dir: &Path,
+    source: &str,
+    dedup_set: &Arc<Mutex<HashSet<u64>>>,
+) -> io::Result<usize> {
+    let _import_guard = lock_imports();
+    let removal = index::remove_photos_by_source(photos_dir, source)?;
+    {
+        let mut set = dedup_set.lock().unwrap();
+        for hash in &removal.hashes {
+            set.remove(hash);
+        }
+    }
+    Ok(removal.removed)
 }
 
 /// Delete the oldest `count` photos to free space for a remote download.

@@ -374,6 +374,12 @@ fn test_import_pipeline() {
         expected_stored_suffix(&rec2.original_name, rec2.line_number)
     );
     assert_ne!(rec1.original_name, rec2.original_name);
+    assert_eq!(
+        rec1.source,
+        index::USB_SOURCE,
+        "USB/local imports must be attributed to the USB source"
+    );
+    assert_eq!(rec2.source, index::USB_SOURCE);
 
     assert!(reader.next_record().unwrap().is_none());
 

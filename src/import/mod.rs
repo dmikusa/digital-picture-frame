@@ -22,4 +22,5 @@ pub mod remote;
 pub mod test_http;
 pub mod usb;
 
+pub(crate) use usb::remove_source_photos;
 pub use usb::{import_from_directory, watch_usb_mounts, MountEvent};

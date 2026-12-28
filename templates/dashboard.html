@@ -3,14 +3,32 @@
 {% block home_active %}active{% endblock %}
 {% block content %}
 <h1>Photo Frame Setup</h1>
-{% if sources.is_empty() %}
+{% if sources.is_empty() && usb_photo_count == 0 %}
 <div class="card">
-    <p>Welcome to the Photo Frame Manager. There are presently no sources for photos configured, please go to the Sources tab and add one.</p>
+    <p>Welcome to the Photo Frame Manager. There are presently no sources for photos configured, please go to the Sources tab and add one, or insert a USB drive with photos.</p>
 </div>
-{% else %}
+{% endif %}
+<div class="card">
+    <div class="row">
+        <div>
+            <h2>USB</h2>
+            <p class="muted">Type: USB</p>
+        </div>
+        {% if usb_photo_count > 0 %}
+        <span>Active</span>
+        {% else %}
+        <span class="muted">Not setup</span>
+        {% endif %}
+    </div>
+    <p>{{ usb_photo_count }} photo(s) imported from USB.</p>
+    {% if usb_photo_count == 0 %}
+    <p class="muted">To add photos, insert a USB drive containing JPEG or HEIC photos into the frame. Photos are imported automatically; you can remove the drive when the import finishes.</p>
+    {% endif %}
+</div>
+{% if !sources.is_empty() %}
 <div class="card">
     <h2>Configured Sources</h2>
-    <p>{{ sources.len() }} source(s) configured</p>
+    <p>{{ sources.len() }} remote source(s) configured</p>
 </div>
 {% for source in sources %}
 <div class="card">

@@ -119,6 +119,7 @@ struct SourceChange {
 struct DashboardTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
     has_changes: bool,
+    usb_photo_count: usize,
 }
 
 #[derive(Template)]
@@ -126,6 +127,7 @@ struct DashboardTemplate<'a> {
 struct SourcesTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
     has_changes: bool,
+    usb_photo_count: usize,
 }
 
 #[derive(Template)]
@@ -158,6 +160,8 @@ struct FinishSetupTemplate<'a> {
     sources: &'a Vec<RemoteSourceConfig>,
     changes: &'a Vec<SourceChange>,
     has_changes: bool,
+    usb_photo_count: usize,
+    has_removals: bool,
 }
 
 #[derive(Template)]
@@ -175,6 +179,12 @@ pub struct AdminServer {
     /// and reverting restores it.
     initial_sources: Vec<RemoteSourceConfig>,
     staged_sources: Arc<Mutex<Vec<RemoteSourceConfig>>>,
+    /// Where the photo index lives, used to report USB photos and delete a
+    /// removed source's photos when changes are applied.
+    photos_dir: Option<PathBuf>,
+    /// Shared dedup set, updated when a removed source's photos are deleted so
+    /// they can be imported again later.
+    dedup_set: Option<Arc<Mutex<HashSet<u64>>>>,
     finished: Arc<AtomicBool>,
     last_request: Arc<Mutex<Instant>>,
     status_path: Option<PathBuf>,
@@ -194,6 +204,8 @@ impl AdminServer {
             bind_addr: "0.0.0.0".to_string(),
             initial_sources: staged_sources.clone(),
             staged_sources: Arc::new(Mutex::new(staged_sources)),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: None,
@@ -212,6 +224,20 @@ impl AdminServer {
     /// the status endpoint reports an empty `sync` object.
     pub fn with_status_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.status_path = Some(path.into());
+        self
+    }
+
+    /// Point the admin server at the photo index so it can show USB photo
+    /// counts and remove photos belonging to deleted sources.
+    pub fn with_photos_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.photos_dir = Some(path.into());
+        self
+    }
+
+    /// Share the process-wide dedup set so removing a source's photos also
+    /// drops their hashes and allows those photos to be imported again later.
+    pub fn with_dedup_set(mut self, dedup_set: Arc<Mutex<HashSet<u64>>>) -> Self {
+        self.dedup_set = Some(dedup_set);
         self
     }
 
@@ -244,6 +270,23 @@ impl AdminServer {
 
     pub fn take_sources(&self) -> Vec<RemoteSourceConfig> {
         lock_or_recover(&self.staged_sources).clone()
+    }
+
+    /// Number of local photos currently attributed to the built-in USB source.
+    fn usb_photo_count(&self) -> usize {
+        let Some(photos_dir) = self.photos_dir.as_ref() else {
+            return 0;
+        };
+        match crate::index::count_photos_by_source(photos_dir, crate::index::USB_SOURCE) {
+            Ok(count) => count,
+            Err(e) => {
+                log::warn!(
+                    "Could not count USB photos in {}: {e}",
+                    photos_dir.display()
+                );
+                0
+            }
+        }
     }
 
     fn has_pending_changes(&self) -> bool {
@@ -363,6 +406,7 @@ impl AdminServer {
                 serve_template(&DashboardTemplate {
                     sources: &sources,
                     has_changes,
+                    usb_photo_count: self.usb_photo_count(),
                 })
             }
             (Method::Get, "/sources") => {
@@ -371,6 +415,7 @@ impl AdminServer {
                 serve_template(&SourcesTemplate {
                     sources: &sources,
                     has_changes,
+                    usb_photo_count: self.usb_photo_count(),
                 })
             }
             (Method::Get, "/sources/add") => serve_template(&AddSourceTemplate {
@@ -391,10 +436,13 @@ impl AdminServer {
                 let sources = lock_or_recover(&self.staged_sources).clone();
                 let changes = config_changes(&self.initial_sources, &sources);
                 let has_changes = !changes.is_empty();
+                let has_removals = changes.iter().any(|change| change.verb == "Remove");
                 serve_template(&FinishSetupTemplate {
                     sources: &sources,
                     changes: &changes,
                     has_changes,
+                    usb_photo_count: self.usb_photo_count(),
+                    has_removals,
                 })
             }
 
@@ -502,10 +550,16 @@ impl AdminServer {
         let names: Vec<_> = sources.iter().map(|s| &s.name).collect();
         let redacted = redact_sources(&sources);
         let sync = self.read_sync_status();
+        let usb_photo_count = self.usb_photo_count();
         let json = serde_json::json!({
             "configured_sources": names,
             "count": sources.len(),
             "sources": redacted,
+            "usb": {
+                "name": "USB",
+                "active": usb_photo_count > 0,
+                "photo_count": usb_photo_count,
+            },
             "sync": sync,
         });
         json_response(200, &json.to_string())
@@ -548,8 +602,9 @@ impl AdminServer {
     fn api_finish(&self, request: &Request) -> Response<Box<dyn std::io::Read + Send>> {
         let html = wants_html(request);
         let sources = lock_or_recover(&self.staged_sources).clone();
+        let usb_photo_count = self.usb_photo_count();
 
-        if let Err(message) = validate_sources(&sources) {
+        if let Err(message) = validate_sources_with_usb(&sources, usb_photo_count > 0) {
             return if html {
                 html_error(400, &message)
             } else {
@@ -561,7 +616,7 @@ impl AdminServer {
         // the server running so the user can fix the problem and retry.
         if let Some(target) = self.save_target.as_ref() {
             let mut config = target.base.clone();
-            config.remote_sources = sources;
+            config.remote_sources = sources.clone();
             if let Err(e) = crate::config::save_config_atomic(&target.path, &config) {
                 let message = format!("Could not save config to {}: {e}", target.path.display());
                 log::error!("{message}");
@@ -574,6 +629,27 @@ impl AdminServer {
             log::info!("Config saved to {}", target.path.display());
         }
 
+        // A source removed from the saved config also loses its locally stored
+        // photos. This happens only when the changes are applied, so Revert
+        // still leaves everything intact.
+        let staged_names: HashSet<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+        let removed_sources: Vec<String> = self
+            .initial_sources
+            .iter()
+            .filter(|source| !staged_names.contains(source.name.as_str()))
+            .map(|source| source.name.clone())
+            .collect();
+        if let Err(e) = self.remove_source_photos(&removed_sources) {
+            let message =
+                format!("Config saved, but photos for a removed source could not be deleted: {e}");
+            log::error!("{message}");
+            return if html {
+                html_error(500, &message)
+            } else {
+                json_error(500, &message)
+            };
+        }
+
         self.finished.store(true, Ordering::Relaxed);
         if html {
             serve_template(&FinishTemplate)
@@ -583,6 +659,27 @@ impl AdminServer {
                 r#"{"ok":true,"message":"Config saved. Server shutting down."}"#,
             )
         }
+    }
+
+    /// Delete the locally stored photos attributed to each removed source.
+    fn remove_source_photos(&self, removed_sources: &[String]) -> io::Result<()> {
+        let Some(photos_dir) = self.photos_dir.as_ref() else {
+            return Ok(());
+        };
+        for name in removed_sources {
+            let removed = match self.dedup_set.as_ref() {
+                Some(dedup_set) => {
+                    crate::import::remove_source_photos(photos_dir, name, dedup_set)?
+                }
+                None => crate::index::remove_photos_by_source(photos_dir, name)?.removed,
+            };
+            log::info!(
+                "Removed {} photo(s) belonging to removed source \"{}\"",
+                removed,
+                name
+            );
+        }
+        Ok(())
     }
 
     /// Discard staged changes and restore the sources loaded from the saved
@@ -762,12 +859,16 @@ fn config_changes(
 
 /// Validate the staged source list at "Finish" time.
 ///
-/// At least one source is required so finishing setup cannot leave the frame
-/// with nothing configured. Sources of unknown types are accepted (other
-/// integrations may use the same schema), but Dropbox and Google Drive entries
-/// must be complete enough to sync.
-fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
-    if sources.is_empty() {
+/// At least one active source is required (a configured remote source or the
+/// built-in USB source with at least one photo) so finishing setup cannot leave
+/// the frame with nothing configured. Sources of unknown types are accepted
+/// (other integrations may use the same schema), but Dropbox and Google Drive
+/// entries must be complete enough to sync.
+fn validate_sources_with_usb(
+    sources: &[RemoteSourceConfig],
+    has_usb_photos: bool,
+) -> Result<(), String> {
+    if sources.is_empty() && !has_usb_photos {
         return Err("Add at least one photo source before applying changes.".into());
     }
 
@@ -777,6 +878,11 @@ fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
         let name = source.name.trim();
         if name.is_empty() {
             return Err(format!("Source {} has an empty name.", index + 1));
+        }
+        if name.eq_ignore_ascii_case(crate::index::USB_SOURCE) {
+            return Err(format!(
+                "Source name \"{name}\" is reserved for the built-in USB source."
+            ));
         }
         if !names.insert(name) {
             return Err(format!("Source name \"{name}\" is used more than once."));
@@ -801,6 +907,11 @@ fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_sources(sources: &[RemoteSourceConfig]) -> Result<(), String> {
+    validate_sources_with_usb(sources, false)
 }
 
 /// Validate the Dropbox portion of a source: it needs exactly one
@@ -1218,6 +1329,21 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_allows_empty_remote_list_with_usb_photos() {
+        assert!(validate_sources_with_usb(&[], true).is_ok());
+        assert!(validate_sources_with_usb(&[], false).is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_reserved_usb_source_name() {
+        for name in ["usb", "USB", "Usb"] {
+            let source = source("dropbox", name, &[("access_token", "sl.x")], 3600);
+            let err = validate_sources(&[source]).unwrap_err();
+            assert!(err.contains("reserved"), "name {name}: got {err}");
+        }
+    }
+
+    #[test]
     fn test_validate_rejects_empty_and_duplicate_names() {
         let no_name = source("dropbox", "  ", &[("access_token", "sl.x")], 3600);
         let err = validate_sources(&[no_name]).unwrap_err();
@@ -1431,6 +1557,8 @@ mod tests {
             bind_addr: "0.0.0.0".to_string(),
             initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(PathBuf::from("/nonexistent/sync-status.json")),
@@ -1467,6 +1595,8 @@ mod tests {
             bind_addr: "0.0.0.0".to_string(),
             initial_sources: Vec::new(),
             staged_sources: Arc::new(Mutex::new(Vec::new())),
+            photos_dir: None,
+            dedup_set: None,
             finished: Arc::new(AtomicBool::new(false)),
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(path),
