@@ -207,7 +207,10 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
 If photos exist, remote sync runs in the background without changing the screen.
 If there are no photos but remote sources are configured, config mode shows a
 "First remote sync in progress" screen and polls the index every 2 seconds,
-resuming the slideshow as soon as a photo appears.
+resuming the slideshow as soon as a photo appears. It also watches
+`sync-status.json`: once every configured source has completed an attempt for
+this wait and there are still no photos (empty source or error), it returns to
+config mode so the user can adjust the source.
 
 ### 1.5 Config Mode Thread
 
@@ -238,15 +241,18 @@ Transitions:
   session with a new password and port).
 - **USB removed during import** (`Importing` empty): photos exist → slideshow;
   no photos with remote sources → first sync; no photos and no sources → setup.
-- **USB removed during config mode**: discard staged changes, stop the server,
-  and recover without reopening setup (slideshow, or first sync if sources are
-  configured but no photos exist).
+- **USB removed during config mode**: if no photos exist, stay in config mode
+  with the current session; otherwise discard staged changes, stop the server,
+  and recover to the slideshow.
 - **`POST /api/finish`**: validate and atomically save staged sources, then
-  recover the same way.
-- **10-minute idle timeout** (reset on every HTTP request): discard staged
-  changes, stop the server, and recover without reopening setup.
+  recover: photos exist → slideshow; no photos with saved remote sources → first
+  sync.
+- **10-minute idle timeout** (reset on every HTTP request): if no photos exist,
+  defer the timeout and keep the session running; otherwise discard staged
+  changes, stop the server, and recover.
 - **First sync screen**: when photos appear, send `RESUME` and return to
-  `Normal`.
+  `Normal`; if every configured source completes an attempt with still no
+  photos, return to `ConfigMode`.
 
 Every transition that stops the admin server also removes
 `/tmp/photo-frame-setup.txt`.
