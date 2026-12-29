@@ -1356,23 +1356,37 @@ int main(void)
                 ok = eglSwapBuffers(g.egl_dpy, g.egl_surf);
                 EGL_CHECK(ok, ok, "eglSwapBuffers");
 
-                g.scanout_fb.bo = gbm_surface_lock_front_buffer(g.gbm_surf);
-                CHECK(g.scanout_fb.bo, "lock front buffer (init)");
-                uint32_t hnd = gbm_bo_get_handle(g.scanout_fb.bo).u32;
-                uint32_t pit = gbm_bo_get_stride(g.scanout_fb.bo);
-                uint32_t bw  = gbm_bo_get_width(g.scanout_fb.bo);
-                uint32_t bh  = gbm_bo_get_height(g.scanout_fb.bo);
+                struct gbm_bo *new_bo = gbm_surface_lock_front_buffer(g.gbm_surf);
+                CHECK(new_bo, "lock front buffer (init)");
+                uint32_t hnd = gbm_bo_get_handle(new_bo).u32;
+                uint32_t pit = gbm_bo_get_stride(new_bo);
+                uint32_t bw  = gbm_bo_get_width(new_bo);
+                uint32_t bh  = gbm_bo_get_height(new_bo);
+                uint32_t new_fb = 0;
                 ret = drmModeAddFB(g.drm_fd, bw, bh, 24, 32,
-                                   pit, hnd, &g.scanout_fb.fb_id);
+                                   pit, hnd, &new_fb);
                 CHECK(ret == 0, "drmModeAddFB (init)");
 
                 if (drmSetMaster(g.drm_fd) < 0) {
                     log_msg(LOG_WARN, "drmSetMaster failed: %s", strerror(errno));
                 }
                 drmModeSetCrtc(g.drm_fd, g.crtc_id, 0, 0, 0, NULL, 0, NULL);
-                ret = drmModeSetCrtc(g.drm_fd, g.crtc_id, g.scanout_fb.fb_id,
+                ret = drmModeSetCrtc(g.drm_fd, g.crtc_id, new_fb,
                                      0, 0, &conn->connector_id, 1, mode);
                 CHECK(ret == 0, "drmModeSetCrtc (init)");
+
+                /* A previous SHOW image may still own the scanout buffer.
+                 * Release it now that the new framebuffer is live, otherwise
+                 * that GBM buffer stays pinned and the next eglSwapBuffers can
+                 * fail with EGL_BAD_ALLOC. */
+                if (g.scanout_fb.bo) {
+                    log_msg(LOG_DEBUG, "Releasing old scanout fb=%u",
+                            g.scanout_fb.fb_id);
+                    drmModeRmFB(g.drm_fd, g.scanout_fb.fb_id);
+                    gbm_surface_release_buffer(g.gbm_surf, g.scanout_fb.bo);
+                }
+                g.scanout_fb.bo    = new_bo;
+                g.scanout_fb.fb_id = new_fb;
                 log_msg(LOG_INFO, "First frame committed (fb=%u)",
                         g.scanout_fb.fb_id);
 
