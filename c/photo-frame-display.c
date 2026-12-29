@@ -915,6 +915,12 @@ int main(void)
 {
     memset(&g, 0, sizeof(g));
     g.running = 1;
+    /* 0 is a valid descriptor (stdin, or a reused socket fd). The connection
+     * fields are guarded by >= 0 checks and compared during epoll dispatch, so
+     * they must start as -1 or an accepted fd 0 can be mistaken for an
+     * already-connected socket and routed to the wrong handler. */
+    g.conn_fd = -1;
+    g.control_conn_fd = -1;
 
     /* stdout/stderr are suppressed by systemd; diagnostics go to tmpfs. */
     if (log_open(DISPLAY_LOG_PATH) != 0) {
