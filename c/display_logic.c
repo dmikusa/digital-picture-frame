@@ -24,6 +24,7 @@ struct display_config read_display_config(void)
     struct display_config cfg = {
         .fade_duration = DEFAULT_FADE_DURATION,
         .skip_frames = DEFAULT_SKIP_FRAMES,
+        .screen_aspect = 0.0f,
     };
 
     const char *env_fade = getenv("PHOTO_FRAME_FADE_DURATION");
@@ -38,7 +39,18 @@ struct display_config read_display_config(void)
         if (cfg.skip_frames < 0) cfg.skip_frames = 0;
     }
 
-    printf("Display config: fade=%.1fs skip=%d\n", cfg.fade_duration, cfg.skip_frames);
+    /* A monitor whose scaler accepts a different aspect mode than the panel
+     * (for example a 3:2 panel driven at 1920x1080) can be compensated by
+     * setting its physical aspect ratio. Reject invalid/non-finite values so
+     * a bad env var cannot produce NaNs in build_quad. */
+    const char *env_aspect = getenv("PHOTO_FRAME_SCREEN_ASPECT");
+    if (env_aspect && env_aspect[0] != '\0') {
+        float aspect = strtof(env_aspect, NULL);
+        if (aspect > 0.0f && aspect < 100.0f) cfg.screen_aspect = aspect;
+    }
+
+    printf("Display config: fade=%.1fs skip=%d screen_aspect=%.3f\n",
+           cfg.fade_duration, cfg.skip_frames, cfg.screen_aspect);
     return cfg;
 }
 

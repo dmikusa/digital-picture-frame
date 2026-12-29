@@ -1001,8 +1001,17 @@ int main(void)
     if (!mode) mode = &conn->modes[0];
     g.mode_w = mode->hdisplay;
     g.mode_h = mode->vdisplay;
-    g.screen_aspect = image_aspect_ratio(g.mode_w, g.mode_h);
-    log_msg(LOG_INFO, "Mode: %dx%d (aspect %.3f)", g.mode_w, g.mode_h, g.screen_aspect);
+    float mode_aspect = image_aspect_ratio(g.mode_w, g.mode_h);
+    g.screen_aspect = mode_aspect;
+    if (cfg.screen_aspect > 0.0f) {
+        g.screen_aspect = cfg.screen_aspect;
+        log_msg(LOG_INFO,
+                "Mode: %dx%d (mode aspect %.3f, using configured screen aspect %.3f)",
+                g.mode_w, g.mode_h, mode_aspect, g.screen_aspect);
+    } else {
+        log_msg(LOG_INFO, "Mode: %dx%d (aspect %.3f)",
+                g.mode_w, g.mode_h, g.screen_aspect);
+    }
 
     const char *sock_path_env = getenv("DISPLAY_SOCKET_PATH");
     const char *sock_path = sock_path_env ? sock_path_env : SOCKET_PATH;
@@ -1055,6 +1064,7 @@ int main(void)
 
     ok = eglMakeCurrent(g.egl_dpy, g.egl_surf, g.egl_surf, g.egl_ctx);
     EGL_CHECK(ok, ok, "eglMakeCurrent");
+    glViewport(0, 0, g.mode_w, g.mode_h);
 
     /* ---- Shaders ------------------------------------------------------- */
     const char *vert_src =

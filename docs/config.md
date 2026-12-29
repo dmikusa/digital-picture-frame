@@ -300,6 +300,7 @@ paths are shared with the manager and must match the corresponding
 |----------|---------|-------------|-------------------|
 | `PHOTO_FRAME_FADE_DURATION` | `1.5` | Fade duration between photos in seconds. `0` = instant cut (no fade). | Any non-negative float (e.g., `0`, `1.5`, `3`) |
 | `PHOTO_FRAME_SKIP_FRAMES` | `0` | Skip frames during fade to reduce CPU load. `0` = render every frame, `1` = render every 2nd frame, etc. | Any non-negative integer |
+| `PHOTO_FRAME_SCREEN_ASPECT` | unset | Physical panel aspect ratio (`width / height`). Set this when the display scaler accepts a different aspect mode than the panel (for example, a 3:2 panel driven at 1920x1080 needs `1.5`) so photos render at their true shape after scaling. | Positive float less than 100 |
 | `DISPLAY_SOCKET_PATH` | `/run/photo-frame/photo-frame.sock` | Socket to listen on for image paths (`IMG`). Must match `display_socket_path`. | Any valid absolute path |
 | `CONTROL_SOCKET_PATH` | `/run/photo-frame/control.sock` | Socket to listen on for control commands (`CLR`/`SHOW`/`RESUME`). Must match `control_socket_path`. | Any valid absolute path |
 

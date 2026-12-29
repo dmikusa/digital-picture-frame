@@ -27,6 +27,13 @@
         } \
     } while(0)
 
+static int near(float a, float b)
+{
+    float d = a - b;
+    if (d < 0.0f) d = -d;
+    return d < 0.001f;
+}
+
 static int test_build_quad(void)
 {
     float v[16];
@@ -51,6 +58,21 @@ static int test_build_quad(void)
     TEST_ASSERT(v[4] == 1.0f);
     TEST_ASSERT(v[1] > -1.0f && v[1] < 0.0f);
     TEST_ASSERT(v[13] < 1.0f && v[13] > 0.0f);
+
+    // A physical 3:2 panel driven at 16:9 is compensated by using 1.5 as the
+    // screen aspect: a 4:3 image uses 4/3 / 1.5 = 8/9 of the output width.
+    build_quad(4.0f / 3.0f, 1.5f, v);
+    TEST_ASSERT(near(v[0], -8.0f / 9.0f));
+    TEST_ASSERT(near(v[4], 8.0f / 9.0f));
+    TEST_ASSERT(v[1] == -1.0f);
+    TEST_ASSERT(v[13] == 1.0f);
+
+    // A 3:4 portrait uses (3/4) / 1.5 = 0.5 of the output width.
+    build_quad(3.0f / 4.0f, 1.5f, v);
+    TEST_ASSERT(near(v[0], -0.5f));
+    TEST_ASSERT(near(v[4], 0.5f));
+    TEST_ASSERT(v[1] == -1.0f);
+    TEST_ASSERT(v[13] == 1.0f);
 
     printf("PASS: build_quad\n");
     return 0;
@@ -90,30 +112,43 @@ static int test_read_display_config(void)
     // Save and clear env vars
     const char *old_fade = getenv("PHOTO_FRAME_FADE_DURATION");
     const char *old_skip = getenv("PHOTO_FRAME_SKIP_FRAMES");
+    const char *old_aspect = getenv("PHOTO_FRAME_SCREEN_ASPECT");
     if (old_fade) unsetenv("PHOTO_FRAME_FADE_DURATION");
     if (old_skip) unsetenv("PHOTO_FRAME_SKIP_FRAMES");
+    if (old_aspect) unsetenv("PHOTO_FRAME_SCREEN_ASPECT");
 
     struct display_config cfg = read_display_config();
     TEST_ASSERT(cfg.fade_duration == 1.5f);
     TEST_ASSERT(cfg.skip_frames == 0);
+    TEST_ASSERT(cfg.screen_aspect == 0.0f);
 
     setenv("PHOTO_FRAME_FADE_DURATION", "3.0", 1);
     setenv("PHOTO_FRAME_SKIP_FRAMES", "2", 1);
+    setenv("PHOTO_FRAME_SCREEN_ASPECT", "1.5", 1);
     cfg = read_display_config();
     TEST_ASSERT(cfg.fade_duration == 3.0f);
     TEST_ASSERT(cfg.skip_frames == 2);
+    TEST_ASSERT(near(cfg.screen_aspect, 1.5f));
 
     setenv("PHOTO_FRAME_FADE_DURATION", "-1.0", 1);
     setenv("PHOTO_FRAME_SKIP_FRAMES", "-5", 1);
+    setenv("PHOTO_FRAME_SCREEN_ASPECT", "-1", 1);
     cfg = read_display_config();
     TEST_ASSERT(cfg.fade_duration == 0.0f);
     TEST_ASSERT(cfg.skip_frames == 0);
+    TEST_ASSERT(cfg.screen_aspect == 0.0f);
+
+    setenv("PHOTO_FRAME_SCREEN_ASPECT", "nan", 1);
+    cfg = read_display_config();
+    TEST_ASSERT(cfg.screen_aspect == 0.0f);
 
     // Restore env vars
     if (old_fade) setenv("PHOTO_FRAME_FADE_DURATION", old_fade, 1);
     else unsetenv("PHOTO_FRAME_FADE_DURATION");
     if (old_skip) setenv("PHOTO_FRAME_SKIP_FRAMES", old_skip, 1);
     else unsetenv("PHOTO_FRAME_SKIP_FRAMES");
+    if (old_aspect) setenv("PHOTO_FRAME_SCREEN_ASPECT", old_aspect, 1);
+    else unsetenv("PHOTO_FRAME_SCREEN_ASPECT");
 
     printf("PASS: read_display_config\n");
     return 0;

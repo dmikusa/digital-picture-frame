@@ -28,6 +28,8 @@
 struct display_config {
     float fade_duration;
     int skip_frames;
+    /* Physical panel aspect ratio override, or 0 to use the mode aspect. */
+    float screen_aspect;
 };
 
 struct display_config read_display_config(void);
