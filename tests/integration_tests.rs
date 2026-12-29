@@ -587,3 +587,82 @@ fn test_full_pipeline_import_then_display() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Display loop discovers photos imported after startup
+// ---------------------------------------------------------------------------
+#[test]
+fn test_display_loop_discovers_photos_imported_after_start() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let socket_path = tmpdir.path().join("display.sock");
+    let photos_dir = tmpdir.path().join("photos");
+    fs::create_dir_all(&photos_dir).unwrap();
+    let (_, meta) = index::init_index(&photos_dir).unwrap();
+    assert_eq!(meta.valid_count, 0);
+
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_clone = received.clone();
+    let server_done = Arc::new(AtomicBool::new(false));
+    let server_done_clone = server_done.clone();
+    let server_handle = thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                let reader = BufReader::new(stream);
+                for line in reader.lines() {
+                    match line {
+                        Ok(line) => received_clone.lock().unwrap().push(line),
+                        Err(_) => break,
+                    }
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if server_done_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    });
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let display_shutdown = shutdown.clone();
+    let display_photos = photos_dir.clone();
+    let display_socket = socket_path.clone();
+    let display_handle = thread::spawn(move || {
+        let _ = app::run_display_loop(&display_photos, &display_socket, display_shutdown);
+    });
+
+    // Let the display loop settle with an empty index, as on first boot while
+    // the first remote sync is still running.
+    thread::sleep(Duration::from_millis(500));
+
+    // Mimic an import appending an entry and syncing index metadata.
+    let (_, meta) = index::init_index(&photos_dir).unwrap();
+    let mut writer = index::IndexWriter::open(&photos_dir, meta).unwrap();
+    writer
+        .append("/photos/photo.jpg", "photo.jpg", 42, "test")
+        .unwrap();
+    writer.sync_metadata().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    server_done.store(true, Ordering::Relaxed);
+    let _ = display_handle.join();
+    let _ = server_handle.join();
+
+    let msgs = received.lock().unwrap();
+    assert!(
+        !msgs.is_empty(),
+        "display loop did not discover photos imported after startup within 3s"
+    );
+    assert_eq!(msgs[0], "IMG /photos/photo.jpg");
+}
