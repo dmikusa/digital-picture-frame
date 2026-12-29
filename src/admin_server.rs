@@ -354,6 +354,24 @@ impl AdminServer {
             }
         }
 
+        // tiny_http_fork's Server::drop sets its close flag but does not wake
+        // the background accept thread, which still owns the listening socket.
+        // Drop the server, then make one throwaway connection so accept()
+        // returns and the thread can exit and release the port.
+        drop(server);
+        let host = if self.bind_addr == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            self.bind_addr.as_str()
+        };
+        let _ = std::net::TcpStream::connect((host, self.port));
+        // Wait briefly for that connection to be accepted so the accept thread
+        // exits and drops the listener before callers pick a port again.
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < deadline && std::net::TcpStream::connect((host, self.port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
         Ok(())
     }
 
@@ -1262,6 +1280,54 @@ mod tests {
 
         let server = server.with_bind_addr("127.0.0.1");
         assert_eq!(server.bind_addr, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_stopping_server_releases_listening_port() {
+        use std::time::Duration;
+
+        let server = Arc::new(
+            AdminServer::new("pw".to_string(), Vec::new())
+                .unwrap()
+                .with_bind_addr("127.0.0.1"),
+        );
+        let port = server.port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let srv = server.clone();
+        let sh = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = srv.run(sh);
+        });
+
+        // Wait for the server to start listening.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "admin server did not start listening on {port}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        // The accept thread must exit and release the port.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => break,
+                Err(e) => assert!(
+                    Instant::now() < deadline,
+                    "port {port} was not released after stopping admin server: {e}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
