@@ -21,7 +21,12 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Fallback check for index changes when a filesystem notification is missed
+/// or delayed. Watcher events still wake the loop immediately; this is only a
+/// low-frequency safety net that avoids relying on notifications alone.
+const INDEX_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Run the display loop: stream photos from the index and send them to the display app.
 pub fn run_display_loop(
@@ -29,7 +34,7 @@ pub fn run_display_loop(
     socket_path: &Path,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let (index_path, mut metadata) = index::init_index(index_dir)?;
+    let (mut index_path, mut metadata) = index::init_index(index_dir)?;
     log::info!("Display loop using index: {}", index_path.display());
 
     // Compact index on startup if ghost ratio > 50%
@@ -39,6 +44,7 @@ pub fn run_display_loop(
             metadata.ghost_ratio()
         );
         metadata = index::compact_index(index_dir, &metadata)?;
+        index_path = index_dir.join(index::build_index_filename(&metadata));
     }
 
     let mut reader = IndexReader::open(&index_path, metadata)?;
@@ -80,6 +86,8 @@ pub fn run_display_loop(
         .map_err(|e| io::Error::other(e.to_string()))?;
 
     let mut current_line = reader.current_line();
+    let mut last_index_check = Instant::now();
+    let mut index_check_requested = false;
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -88,22 +96,31 @@ pub fn run_display_loop(
             break;
         }
 
-        // Check for index change notifications
-        if let Ok(event) = notify_rx.try_recv() {
-            match event.kind {
-                notify::EventKind::Modify(_) | notify::EventKind::Create(_) => {
-                    log::info!("Index file changed, reopening");
-                    // Re-init index and seek to previous position
-                    let (new_path, new_meta) = index::init_index(index_dir)?;
-                    metadata = new_meta;
-                    reader = IndexReader::open(&new_path, metadata)?;
-                    if let Err(e) = reader.seek_to(current_line) {
-                        log::warn!("Failed to seek to previous position: {}", e);
-                        // If seek fails, just start from the beginning of valid lines
-                        let _ = reader.seek_to(metadata.start_line);
-                    }
+        // Drain all pending watcher events. A burst of events (for example
+        // several imports in a row) is handled in one pass instead of one
+        // event per loop iteration.
+        while notify_rx.try_recv().is_ok() {
+            index_check_requested = true;
+        }
+
+        // Check the index on watcher events and on a short fallback interval.
+        // The fallback means a missed or delayed filesystem notification can
+        // never leave the slideshow stuck on an empty index.
+        if index_check_requested || last_index_check.elapsed() >= INDEX_POLL_INTERVAL {
+            index_check_requested = false;
+            last_index_check = Instant::now();
+            let (new_path, new_meta) = index::init_index(index_dir)?;
+            if new_path != index_path || new_meta != metadata {
+                log::info!("Index file changed, reopening");
+                index_path = new_path;
+                metadata = new_meta;
+                reader = IndexReader::open(&index_path, metadata)?;
+                if let Err(e) = reader.seek_to(current_line) {
+                    log::warn!("Failed to seek to previous position: {}", e);
+                    // If seek fails, just start from the beginning of valid lines
+                    let _ = reader.seek_to(metadata.start_line);
+                    current_line = metadata.start_line;
                 }
-                _ => {}
             }
         }
 
@@ -126,8 +143,21 @@ pub fn run_display_loop(
                     }
                     current_line = metadata.start_line;
                 } else {
-                    // No valid photos, wait for new ones
-                    std::thread::sleep(Duration::from_secs(5));
+                    // No valid photos. Block until an event arrives or the
+                    // fallback poll is due, so a missed notification cannot
+                    // leave the frame stuck on the status screen forever.
+                    let remaining = INDEX_POLL_INTERVAL.saturating_sub(last_index_check.elapsed());
+                    if remaining.is_zero() {
+                        continue;
+                    }
+                    match notify_rx.recv_timeout(remaining) {
+                        Ok(_) => index_check_requested = true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            log::warn!("Index watcher disconnected; polling for changes");
+                            std::thread::sleep(remaining);
+                        }
+                    }
                 }
             }
             Err(e) => {
