@@ -204,7 +204,7 @@ a USB drive is inserted during an existing session.
 | Startup condition | Screen |
 |-------------------|--------|
 | Photos exist | Slideshow (remote sync runs in the background) |
-| No photos, remote sources configured | "First remote sync in progress"; switches to the slideshow when photos arrive |
+| No photos, remote sources configured | "First remote sync in progress"; switches to the slideshow when photos arrive, or back to config mode if the sync finishes with no photos |
 | No photos, no remote sources | Setup QR code and admin URL |
 
 While a USB drive is being imported, the screen shows "Importing photos...".
@@ -213,6 +213,12 @@ password/port), imports the drive, then starts a fresh setup session. If the
 admin server cannot be created, entry is retried; the manager does not exit. A
 display app that cannot show the QR screen never stops the admin server, and the
 setup details remain available in `/tmp/photo-frame-setup.txt` (see below).
+
+If there are still no photos when config mode tries to exit (for example after
+USB removal or the idle timeout), the frame stays in config mode: there is
+nothing else to display. The idle timeout is deferred while the library is
+empty and the session stays open. Applying a saved remote-source configuration
+with no local photos starts the first-sync screen instead.
 
 The QR code and the primary URL use the frame's detected LAN address
 (`http://<ip>:<port>`), so a phone on the same network can connect without any
@@ -247,9 +253,10 @@ source, or the built-in USB source when the index has `usb` photos. Applying a
 source removal also deletes that source's locally stored photos and clears its
 dedup hashes. A validation error is reported without stopping the server, and a
 write failure leaves the server running so the user can fix the problem and
-retry. Leaving config mode (USB removal or the 10-minute idle timeout) discards
-staged changes without writing anything, and Revert restores the saved sources
-without deleting photos.
+retry. Leaving config mode with photos present (USB removal or the 10-minute
+idle timeout) discards staged changes without writing anything, and Revert
+restores the saved sources without deleting photos. With no photos, the frame
+stays in config mode rather than resuming an empty slideshow.
 
 Leaving config mode sends `RESUME` to the display app. If that write fails (for
 example a broken pipe after the display app closed its control socket), the

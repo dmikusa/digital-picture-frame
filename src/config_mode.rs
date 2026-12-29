@@ -17,6 +17,7 @@
 use crate::admin_server::{AdminServer, AUTH_USERNAME};
 use crate::config::{write_private_file, Config};
 use crate::control::ControlClient;
+use crate::import::remote::SyncStatus;
 use crate::import::MountEvent;
 use crate::qr;
 use std::collections::HashSet;
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long to wait before retrying a config-mode entry that could not reach
 /// the display app (for example, because it has not created its socket yet).
@@ -54,48 +55,78 @@ pub const SETUP_CREDENTIALS_PATH: &str = "/tmp/photo-frame-setup.txt";
 /// How often the first-sync screen checks the index for newly synced photos.
 const FIRST_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// What to show when the manager starts, before any USB events arrive.
+/// The stable screen a frame should show given what it has available.
+///
+/// Transient states (`Importing`, `PendingConfigMode`) eventually resolve back
+/// to one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StartupState {
+enum DisplayMode {
     /// Photos exist, so run the slideshow.
     Slideshow,
     /// No photos, but remote sources are configured: wait for the first sync.
     FirstSync,
-    /// No photos and no remote sources: this is a fresh frame, so show setup.
+    /// No photos and nothing else to display: show the setup/config screen.
     ConfigMode,
 }
 
-/// Where to return after an import ends or a config session closes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecoveryState {
-    Slideshow,
-    FirstSync,
-    ConfigMode,
-}
-
-/// Recovery after an import stops, for example because the USB was removed.
+/// Stable screen for the current photo count and configured remote sources.
 ///
-/// With nothing to display, a frame that has never been configured goes back
-/// to the setup screen so the user can recover.
-fn recovery_after_import(valid_count: usize, has_remote_sources: bool) -> RecoveryState {
-    match (valid_count > 0, has_remote_sources) {
-        (true, _) => RecoveryState::Slideshow,
-        (false, true) => RecoveryState::FirstSync,
-        (false, false) => RecoveryState::ConfigMode,
+/// This is the single rule for startup, recovery after a USB import, and any
+/// other transition that does not know why it got here.
+fn desired_mode(valid_count: usize, has_remote_sources: bool) -> DisplayMode {
+    if valid_count > 0 {
+        DisplayMode::Slideshow
+    } else if has_remote_sources {
+        DisplayMode::FirstSync
+    } else {
+        DisplayMode::ConfigMode
     }
 }
 
-/// Recovery after config mode ends (finish, USB removal, or idle timeout).
+/// Stable screen after config mode ends.
 ///
-/// Setup is deliberately not reopened: the user either saved a config or
-/// cancelled the session, so bouncing straight back into the QR screen would be
-/// surprising. Remote sources still get the first-sync screen.
-fn recovery_after_config(valid_count: usize, has_remote_sources: bool) -> RecoveryState {
-    match (valid_count > 0, has_remote_sources) {
-        (true, _) => RecoveryState::Slideshow,
-        (false, true) => RecoveryState::FirstSync,
-        (false, false) => RecoveryState::Slideshow,
+/// Leaving config mode without saving (USB removal or idle timeout) must never
+/// leave an empty frame in the slideshow: if there is still nothing to display,
+/// stay in config mode. Applying a saved configuration with remote sources
+/// starts the first sync instead.
+fn mode_after_config(valid_count: usize, has_remote_sources: bool, saved: bool) -> DisplayMode {
+    if valid_count > 0 {
+        DisplayMode::Slideshow
+    } else if saved && has_remote_sources {
+        DisplayMode::FirstSync
+    } else {
+        DisplayMode::ConfigMode
     }
+}
+
+/// Unix seconds, used to distinguish a sync attempt made for this first-sync
+/// wait from a stale `sync-status.json` left by an earlier run.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// True when every configured remote source has completed an attempt that
+/// counts for the current first-sync wait.
+///
+/// An attempt at or after `started_at` is current. An older attempt counts only
+/// if it succeeded (`last_sync` is set), meaning that source was already synced
+/// to an empty result and will not run again until its interval.
+fn first_sync_finished(status: &SyncStatus, source_names: &[&str], started_at: u64) -> bool {
+    if source_names.is_empty() {
+        return false;
+    }
+    source_names.iter().all(|name| {
+        let Some(entry) = status.sources.get(*name) else {
+            return false;
+        };
+        match entry.last_attempt {
+            None => false,
+            Some(attempt) => attempt >= started_at || entry.last_sync.is_some(),
+        }
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -110,17 +141,6 @@ enum ConfigState {
     PendingConfigMode { retry_at: Instant },
     /// Showing config-QR on screen, admin server running (Phase 7).
     ConfigMode,
-}
-
-/// Pick the startup screen from the current photo count and config.
-fn initial_state(valid_count: usize, has_remote_sources: bool) -> StartupState {
-    if valid_count > 0 {
-        StartupState::Slideshow
-    } else if has_remote_sources {
-        StartupState::FirstSync
-    } else {
-        StartupState::ConfigMode
-    }
 }
 
 /// Number of valid photos currently in the index.
@@ -224,6 +244,12 @@ pub struct ConfigEnvironment {
     dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
     pending_screen: Option<PendingScreen>,
     resume_pending: Option<PendingResume>,
+    /// Unix seconds when the current FirstSync wait began.
+    first_sync_started_at: u64,
+    /// The admin-server timeout was reached while there were no photos to
+    /// display. Defer it until a request or state change touches the session
+    /// instead of repeatedly re-checking the photo index.
+    timeout_deferred: bool,
 }
 
 impl ConfigEnvironment {
@@ -245,6 +271,8 @@ impl ConfigEnvironment {
             dedup_set: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pending_screen: None,
             resume_pending: None,
+            first_sync_started_at: 0,
+            timeout_deferred: false,
         }
     }
 
@@ -327,6 +355,7 @@ impl ConfigEnvironment {
             qr::MDNS_HOST
         );
         self.state = ConfigState::ConfigMode;
+        self.timeout_deferred = false;
 
         Ok(())
     }
@@ -467,6 +496,17 @@ impl ConfigEnvironment {
         }
     }
 
+    /// Stable destination if the current config session ends. Used both for
+    /// transitions and to decide whether an idle timeout can leave config mode
+    /// (an empty frame has nowhere else to go).
+    fn config_exit_mode(&self, saved: bool) -> DisplayMode {
+        mode_after_config(
+            photo_count(&self.config.photos_dir),
+            !self.config.remote_sources.is_empty(),
+            saved,
+        )
+    }
+
     /// Leave config mode: stop the admin server and recover to the right
     /// screen.
     ///
@@ -474,38 +514,105 @@ impl ConfigEnvironment {
     /// handling `POST /api/finish` — a failed write keeps the server running
     /// and never sets `finished`, so it cannot reach here — so this only
     /// mirrors the staged sources into the live config for the next session.
+    ///
+    /// Leaving without photos and without a saved remote source keeps the
+    /// current config session up: there is nothing else to show.
     fn leave_config_mode(&mut self, save: bool, fallback_ip: &str) {
-        log::info!("Leaving config mode (save={save})");
-
         let staged = self.server.as_ref().map(|server| server.take_sources());
-        self.stop_server();
-
         if save {
             if let Some(sources) = staged {
                 self.apply_staged_sources(sources);
             }
         }
 
-        let recovery = recovery_after_config(
-            photo_count(&self.config.photos_dir),
-            !self.config.remote_sources.is_empty(),
-        );
-        self.recover_to(recovery, fallback_ip);
+        let target = self.config_exit_mode(save);
+        if target == DisplayMode::ConfigMode {
+            log::info!("Staying in config mode — no photos to display yet");
+            return;
+        }
+
+        log::info!("Leaving config mode (save={save})");
+        self.stop_server();
+        self.apply_display_mode(target, fallback_ip);
     }
 
-    /// Apply a recovery decision, updating the display and the state.
-    fn recover_to(&mut self, recovery: RecoveryState, fallback_ip: &str) {
-        match recovery {
-            RecoveryState::Slideshow => {
+    /// Apply a stable display mode, updating the state and display.
+    fn apply_display_mode(&mut self, mode: DisplayMode, fallback_ip: &str) {
+        match mode {
+            DisplayMode::Slideshow => {
                 self.state = ConfigState::Normal;
                 self.resume_slideshow();
             }
-            RecoveryState::FirstSync => {
-                self.state = ConfigState::FirstSync;
-                self.show_first_sync_screen();
-            }
-            RecoveryState::ConfigMode => self.begin_config_mode(fallback_ip),
+            DisplayMode::FirstSync => self.enter_first_sync(),
+            DisplayMode::ConfigMode => self.begin_config_mode(fallback_ip),
         }
+    }
+
+    /// Enter the first-sync wait, recording when it began so a completed but
+    /// empty sync can fall back to config mode.
+    fn enter_first_sync(&mut self) {
+        self.first_sync_started_at = unix_now();
+        self.state = ConfigState::FirstSync;
+        self.show_first_sync_screen();
+    }
+
+    /// Check whether the first remote sync produced photos or finished empty.
+    fn poll_first_sync(&mut self, fallback_ip: &str) {
+        if !matches!(self.state, ConfigState::FirstSync) {
+            return;
+        }
+        if photos_available(&self.config.photos_dir) {
+            log::info!("First-sync photos available — resuming slideshow");
+            self.state = ConfigState::Normal;
+            self.resume_slideshow();
+            return;
+        }
+
+        let names: Vec<&str> = self
+            .config
+            .remote_sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        let status_path = self
+            .config
+            .photos_dir
+            .join(crate::admin_server::SYNC_STATUS_FILE);
+        let status = SyncStatus::load(&status_path);
+        if first_sync_finished(&status, &names, self.first_sync_started_at) {
+            log::info!("First remote sync finished with no photos — returning to config mode");
+            self.begin_config_mode(fallback_ip);
+        }
+    }
+
+    /// Handle the admin session idle timeout.
+    ///
+    /// Returns true when the timeout resulted in a state change. A frame with
+    /// no photos has nothing to resume, so its timeout is deferred rather than
+    /// leaving config mode or restarting the QR session.
+    fn handle_config_timeout(&mut self, fallback_ip: &str) -> bool {
+        if !matches!(self.state, ConfigState::ConfigMode) {
+            return false;
+        }
+        let Some(server) = self.server.as_ref() else {
+            return false;
+        };
+        if !server.timed_out() {
+            // A request refreshed the session; allow a future idle timeout.
+            self.timeout_deferred = false;
+            return false;
+        }
+        if self.timeout_deferred {
+            return false;
+        }
+        if self.config_exit_mode(false) == DisplayMode::ConfigMode {
+            self.timeout_deferred = true;
+            log::info!("Config mode idle timeout deferred: no photos to display yet");
+            return false;
+        }
+        log::info!("Config mode timed out");
+        self.leave_config_mode(false, fallback_ip);
+        true
     }
 
     /// Remember `sources` so a later config session stages them.
@@ -648,17 +755,17 @@ impl ConfigEnvironment {
                         _ => false,
                     };
                     if empty {
-                        let recovery = recovery_after_import(
+                        let mode = desired_mode(
                             photo_count(&self.config.photos_dir),
                             !self.config.remote_sources.is_empty(),
                         );
-                        self.recover_to(recovery, fallback_ip);
+                        self.apply_display_mode(mode, fallback_ip);
                     }
                 } else if matches!(
                     self.state,
                     ConfigState::ConfigMode | ConfigState::PendingConfigMode { .. }
                 ) {
-                    log::info!("USB removed — leaving config mode ({})", path.display());
+                    log::info!("USB removed ({})", path.display());
                     self.leave_config_mode(false, fallback_ip);
                 } else {
                     log::info!("USB removed: {}", path.display());
@@ -702,21 +809,20 @@ pub fn run_config_mode_loop(
 
     // Decide what to show on startup from the photo index and the config.
     let valid_count = crate::index::init_index(&config.photos_dir)?.1.valid_count;
-    let startup = initial_state(valid_count, !config.remote_sources.is_empty());
+    let startup = desired_mode(valid_count, !config.remote_sources.is_empty());
 
     let mut env =
         ConfigEnvironment::new(config, &control_socket_path, config_path).with_dedup_set(dedup_set);
 
     match startup {
-        StartupState::Slideshow => {
+        DisplayMode::Slideshow => {
             log::info!("Photos available — starting in slideshow mode");
         }
-        StartupState::FirstSync => {
+        DisplayMode::FirstSync => {
             log::info!("No photos yet and remote sources configured — waiting for first sync");
-            env.state = ConfigState::FirstSync;
-            env.show_first_sync_screen();
+            env.enter_first_sync();
         }
-        StartupState::ConfigMode => {
+        DisplayMode::ConfigMode => {
             log::info!("First boot detected — entering config mode");
             env.begin_config_mode(&fallback_ip);
         }
@@ -728,8 +834,10 @@ pub fn run_config_mode_loop(
         if shutdown.load(Ordering::Relaxed) {
             log::info!("Config mode shutting down");
             if matches!(env.state, ConfigState::ConfigMode) {
-                let save = env.server.as_ref().map(|s| s.finished()).unwrap_or(false);
-                env.leave_config_mode(save, &fallback_ip);
+                // Stop the server and try to release any held screen, but never
+                // start a new config session while shutting down.
+                env.stop_server();
+                env.resume_slideshow();
             } else {
                 env.stop_server();
             }
@@ -749,17 +857,18 @@ pub fn run_config_mode_loop(
 
         // Check if the user finished setup or the session timed out.
         if matches!(env.state, ConfigState::ConfigMode) {
-            if let Some(ref server) = env.server {
-                if server.finished() {
-                    log::info!("User finished setup — saving config");
-                    env.leave_config_mode(true, &fallback_ip);
-                    continue;
-                }
-                if server.timed_out() {
-                    log::info!("Config mode timed out");
-                    env.leave_config_mode(false, &fallback_ip);
-                    continue;
-                }
+            let finished = env
+                .server
+                .as_ref()
+                .map(|server| server.finished())
+                .unwrap_or(false);
+            if finished {
+                log::info!("User finished setup — saving config");
+                env.leave_config_mode(true, &fallback_ip);
+                continue;
+            }
+            if env.handle_config_timeout(&fallback_ip) {
+                continue;
             }
         }
 
@@ -779,17 +888,13 @@ pub fn run_config_mode_loop(
             }
         }
 
-        // While waiting for the first remote sync, watch the index so the
-        // slideshow resumes as soon as photos show up.
+        // While waiting for the first remote sync, watch the index for photos
+        // and the sync status file for a completed empty/error attempt.
         if matches!(env.state, ConfigState::FirstSync)
             && next_first_sync_poll.elapsed() >= FIRST_SYNC_POLL_INTERVAL
         {
             next_first_sync_poll = Instant::now();
-            if photos_available(&env.config.photos_dir) {
-                log::info!("First-sync photos available — resuming slideshow");
-                env.resume_slideshow();
-                env.state = ConfigState::Normal;
-            }
+            env.poll_first_sync(&fallback_ip);
         }
 
         match event_rx.recv_timeout(Duration::from_millis(500)) {
@@ -839,42 +944,196 @@ mod tests {
     }
 
     #[test]
-    fn initial_state_prefers_existing_photos() {
-        assert_eq!(initial_state(3, false), StartupState::Slideshow);
-        assert_eq!(initial_state(3, true), StartupState::Slideshow);
+    fn desired_mode_prefers_existing_photos() {
+        assert_eq!(desired_mode(3, false), DisplayMode::Slideshow);
+        assert_eq!(desired_mode(3, true), DisplayMode::Slideshow);
     }
 
     #[test]
-    fn initial_state_waits_for_first_remote_sync() {
+    fn desired_mode_waits_for_first_remote_sync() {
         // No photos yet, but remote sources will produce some: do not show the
         // QR screen, show the first-sync status instead.
-        assert_eq!(initial_state(0, true), StartupState::FirstSync);
+        assert_eq!(desired_mode(0, true), DisplayMode::FirstSync);
     }
 
     #[test]
-    fn initial_state_enters_config_mode_on_fresh_frame() {
-        assert_eq!(initial_state(0, false), StartupState::ConfigMode);
+    fn desired_mode_enters_config_mode_on_fresh_frame() {
+        assert_eq!(desired_mode(0, false), DisplayMode::ConfigMode);
+        // This also covers recovery after a cancelled USB import.
+        assert_eq!(desired_mode(0, false), DisplayMode::ConfigMode);
     }
 
     #[test]
-    fn recovery_after_import_returns_to_setup_when_empty() {
-        // A cancelled import on an unconfigured frame should reopen setup
-        // rather than run a slideshow with nothing in it.
-        assert_eq!(recovery_after_import(0, false), RecoveryState::ConfigMode);
-        assert_eq!(recovery_after_import(0, true), RecoveryState::FirstSync);
-        assert_eq!(recovery_after_import(5, false), RecoveryState::Slideshow);
-        assert_eq!(recovery_after_import(5, true), RecoveryState::Slideshow);
+    fn mode_after_config_keeps_empty_frames_in_config_mode() {
+        // Nothing was saved or there are no photos, so there is nothing to
+        // display: stay on the QR/config screen (including after USB removal or
+        // an idle timeout).
+        assert_eq!(mode_after_config(0, false, false), DisplayMode::ConfigMode);
+        assert_eq!(mode_after_config(0, true, false), DisplayMode::ConfigMode);
+
+        // Applying a remote-source config for the first time starts the sync.
+        assert_eq!(mode_after_config(0, true, true), DisplayMode::FirstSync);
+        // A successful config with USB/remote photos goes to the slideshow.
+        assert_eq!(mode_after_config(5, false, false), DisplayMode::Slideshow);
+        assert_eq!(mode_after_config(5, true, false), DisplayMode::Slideshow);
+        assert_eq!(mode_after_config(5, true, true), DisplayMode::Slideshow);
     }
 
     #[test]
-    fn recovery_after_config_does_not_reopen_setup() {
-        // Cancelling or timing out config mode must not bounce the user
-        // straight back into the QR screen.
-        assert_eq!(recovery_after_config(0, false), RecoveryState::Slideshow);
-        // Remote sources still deserve the first-sync screen.
-        assert_eq!(recovery_after_config(0, true), RecoveryState::FirstSync);
-        assert_eq!(recovery_after_config(5, false), RecoveryState::Slideshow);
-        assert_eq!(recovery_after_config(5, true), RecoveryState::Slideshow);
+    fn first_sync_finished_requires_all_configured_sources() {
+        use crate::import::remote::{SourceStatus, SyncState};
+
+        let mut status = SyncStatus::default();
+        status.sources.insert(
+            "One".to_string(),
+            SourceStatus {
+                last_sync: None,
+                last_attempt: Some(100),
+                state: SyncState::Ok,
+                error: None,
+            },
+        );
+        assert!(!first_sync_finished(&status, &["One", "Two"], 100));
+
+        status.sources.insert(
+            "Two".to_string(),
+            SourceStatus {
+                last_sync: None,
+                last_attempt: Some(101),
+                state: SyncState::Ok,
+                error: None,
+            },
+        );
+        assert!(first_sync_finished(&status, &["One", "Two"], 100));
+        assert!(!first_sync_finished(&SyncStatus::default(), &[], 100));
+    }
+
+    #[test]
+    fn first_sync_finished_handles_stale_and_failed_attempts() {
+        use crate::import::remote::{SourceStatus, SyncState};
+
+        let mut status = SyncStatus::default();
+        status.sources.insert(
+            "Source".to_string(),
+            SourceStatus {
+                last_sync: None,
+                last_attempt: Some(50),
+                state: SyncState::Error,
+                error: Some("network".to_string()),
+            },
+        );
+        // An old failed attempt needs a new attempt for this wait.
+        assert!(!first_sync_finished(&status, &["Source"], 100));
+
+        // An old success means the source was already synced empty and will
+        // not run again until its interval.
+        status.sources.get_mut("Source").unwrap().last_sync = Some(50);
+        assert!(first_sync_finished(&status, &["Source"], 100));
+
+        // A new attempt counts even if it failed, so config mode can reopen.
+        let entry = status.sources.get_mut("Source").unwrap();
+        entry.last_sync = None;
+        entry.last_attempt = Some(100);
+        assert!(first_sync_finished(&status, &["Source"], 100));
+    }
+
+    #[test]
+    fn poll_first_sync_returns_to_config_mode_when_sync_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut config = sample_config(photos_dir.clone());
+        config.remote_sources[0].name = "Test".to_string();
+        let mut env = test_env(dir.path(), config);
+        env.enter_first_sync();
+        env.first_sync_started_at = unix_now() - 10;
+        use crate::import::remote::{SourceStatus, SyncState};
+        let mut status = SyncStatus::default();
+        status.sources.insert(
+            "Test".to_string(),
+            SourceStatus {
+                last_sync: None,
+                last_attempt: Some(unix_now()),
+                state: SyncState::Ok,
+                error: None,
+            },
+        );
+        status.save(&photos_dir.join(crate::admin_server::SYNC_STATUS_FILE));
+
+        env.poll_first_sync("127.0.0.1");
+
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(env.server.is_some());
+        env.stop_server();
+    }
+
+    #[test]
+    fn poll_first_sync_transitions_to_slideshow_when_photos_appear() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut env = test_env(dir.path(), sample_config(photos_dir.clone()));
+        env.enter_first_sync();
+        fs::write(photos_dir.join("index-0-1.csv"), "").unwrap();
+
+        env.poll_first_sync("127.0.0.1");
+
+        assert_eq!(env.state, ConfigState::Normal);
+    }
+
+    #[test]
+    fn leave_config_mode_stays_in_config_without_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut config = sample_config(photos_dir);
+        config.remote_sources.clear();
+        let mut env = test_env(dir.path(), config);
+        env.enter_config_mode("127.0.0.1").unwrap();
+        assert_eq!(env.state, ConfigState::ConfigMode);
+
+        env.leave_config_mode(false, "127.0.0.1");
+
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(env.server.is_some(), "empty frame keeps its config session");
+        env.stop_server();
+    }
+
+    #[test]
+    fn config_timeout_is_deferred_without_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut config = sample_config(photos_dir);
+        config.remote_sources.clear();
+        let mut env = test_env(dir.path(), config);
+        env.enter_config_mode("127.0.0.1").unwrap();
+        env.server.as_ref().unwrap().force_timed_out_for_test();
+
+        assert!(!env.handle_config_timeout("127.0.0.1"));
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(
+            env.server.is_some(),
+            "empty frame keeps waiting in config mode"
+        );
+        env.stop_server();
+    }
+
+    #[test]
+    fn config_timeout_leaves_config_once_photos_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        fs::write(photos_dir.join("index-0-1.csv"), "").unwrap();
+        let mut config = sample_config(photos_dir);
+        config.remote_sources.clear();
+        let mut env = test_env(dir.path(), config);
+        env.enter_config_mode("127.0.0.1").unwrap();
+        env.server.as_ref().unwrap().force_timed_out_for_test();
+
+        assert!(env.handle_config_timeout("127.0.0.1"));
+        assert_eq!(env.state, ConfigState::Normal);
+        assert!(env.server.is_none());
     }
 
     #[test]
