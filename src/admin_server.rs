@@ -274,6 +274,14 @@ impl AdminServer {
         last.elapsed().as_secs() >= 600
     }
 
+    /// Test-only helper to age the last request past the idle timeout.
+    #[cfg(test)]
+    pub(crate) fn force_timed_out_for_test(&self) {
+        if let Some(t) = Instant::now().checked_sub(std::time::Duration::from_secs(601)) {
+            *lock_or_recover(&self.last_request) = t;
+        }
+    }
+
     pub fn take_sources(&self) -> Vec<RemoteSourceConfig> {
         lock_or_recover(&self.staged_sources).clone()
     }
