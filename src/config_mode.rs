@@ -351,11 +351,7 @@ impl ConfigEnvironment {
             }
         };
 
-        if let Err(e) = self
-            .control
-            .clear()
-            .and_then(|()| self.control.show(&qr_path))
-        {
+        if let Err(e) = self.show_image(&qr_path) {
             log::warn!(
                 "Could not display setup screen: {e}; setup is still available at \
                  http://{}:{} (credentials: {})",
@@ -367,6 +363,28 @@ impl ConfigEnvironment {
         }
 
         true
+    }
+
+    /// Send CLR + SHOW for `path`, retrying the whole sequence once on a fresh
+    /// control connection if the existing one was closed (for example because
+    /// the display app restarted while the manager was idle).
+    fn show_image(&mut self, path: &Path) -> io::Result<()> {
+        match self.control.clear().and_then(|()| self.control.show(path)) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                log::warn!("Control connection lost while showing screen ({e}); reconnecting");
+                self.control.clear().and_then(|()| self.control.show(path))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Retry a setup screen that could not be shown earlier, if it is due.
@@ -556,7 +574,7 @@ impl ConfigEnvironment {
 
         match qr::render_status_screen(&self.config, title, lines) {
             Ok(path) => {
-                if let Err(e) = self.control.clear().and_then(|()| self.control.show(&path)) {
+                if let Err(e) = self.show_image(&path) {
                     log::warn!("Could not display status screen: {e}");
                 }
             }
@@ -1168,6 +1186,61 @@ mod tests {
         assert!(
             env.resume_pending.is_none(),
             "showing a status screen pauses the slideshow"
+        );
+    }
+
+    #[test]
+    fn show_image_reconnects_after_control_connection_is_lost() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = test_env(dir.path(), sample_config(dir.path().to_path_buf()));
+        let socket_path = dir.path().join("control.sock");
+        env.control = ControlClient::with_timeout(&socket_path, Duration::from_millis(500));
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let (first_ready_tx, first_ready_rx) = std::sync::mpsc::channel();
+        let (close_first_tx, close_first_rx) = std::sync::mpsc::channel();
+        let (first_closed_tx, first_closed_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            // First connection: read the initial command, then simulate the
+            // display app restarting by closing it.
+            let (mut first, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = first.read(&mut buf).unwrap();
+            first_ready_tx.send(()).unwrap();
+            close_first_rx.recv().unwrap();
+            drop(first);
+            first_closed_tx.send(()).unwrap();
+
+            // Second connection: the retry must send CLR + SHOW on this fresh
+            // connection.
+            let (second, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(second);
+            let mut lines = Vec::new();
+            while lines.len() < 2 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                lines.push(line);
+            }
+            lines
+        });
+
+        env.control.clear().unwrap();
+        first_ready_rx.recv().unwrap();
+        close_first_tx.send(()).unwrap();
+        first_closed_rx.recv().unwrap();
+
+        let screen = dir.path().join("screen.jpg");
+        env.show_image(&screen).unwrap();
+
+        let lines = handle.join().unwrap();
+        assert_eq!(
+            lines,
+            vec!["CLR\n".to_string(), format!("SHOW {}\n", screen.display())]
         );
     }
 }
