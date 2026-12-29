@@ -409,6 +409,9 @@ The C app reads these optional variables at startup:
 - `PHOTO_FRAME_FADE_DURATION`: cross-fade seconds. Default 1.5; 0 = instant cut.
 - `PHOTO_FRAME_SKIP_FRAMES`: skip N frames during a fade to reduce CPU. 0 =
   render every frame (default).
+- `PHOTO_FRAME_SCREEN_ASPECT`: physical panel width/height ratio for displays
+  that scale a different aspect mode (for example a 3:2 panel driven at
+  1920x1080 uses 1.5). Unset uses the selected mode's aspect.
 - `DISPLAY_SOCKET_PATH`: image socket. Default
   `/run/photo-frame/photo-frame.sock`.
 - `CONTROL_SOCKET_PATH`: control socket. Default

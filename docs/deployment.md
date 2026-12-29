@@ -154,6 +154,6 @@ See [updates.md](updates.md) for the bundle format, commands, signing keys, the 
 There are two configuration files, which you may edit directly:
 
 1. `/etc/photo-frame/config.toml` settings for the Photo Manager (photos directory, socket path, resolution, etc.).
-2. `/etc/photo-frame/display.env` settins for the Display (fade duration, frame skip).
+2. `/etc/photo-frame/display.env` settings for the Display (fade duration, frame skip, optional physical screen aspect).
 
 Both files are marked as `conffiles`, so `dpkg` will preserve your changes on package upgrades.
