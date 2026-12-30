@@ -136,6 +136,7 @@ The package installs and starts these systemd services:
 
 - `photo-frame-display.service` — the C DRM display app
 - `photo-frame-manager.service` — the Rust manager
+- `photo-frame-hdmi-shutdown.service` — optional root watcher that powers off after HDMI stays disconnected
 - `photo-frame-update-guard.service` — oneshot boot guard for app updates.
 
 The `photo-frame-update-guard` service is a no-op unless an update was activated and never confirmed, in which case it confirms the new release or reverts to the previous one.

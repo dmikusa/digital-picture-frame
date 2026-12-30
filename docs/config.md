@@ -306,9 +306,28 @@ validation, and the saved `config.toml` keep the real values.
 If the status file is missing or unreadable, `sync` is an empty object. The
 endpoint requires the config-mode basic-auth password.
 
+## Safe shutdown
+
+The Debian package installs a small root service,
+`photo-frame-hdmi-shutdown.service`, which watches the DRM HDMI connector
+status. Setting `PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` in
+`/etc/photo-frame/display.env` (for example `30` seconds) makes it queue
+`systemctl poweroff --no-block` after the connector stays disconnected for that
+long. The service is root-only so the unprivileged manager needs no sudoers
+rule or privileged helper. It and the updated `photo-frame-manager` binary are
+installed by the Debian package, not by app-only update bundles, so an existing
+frame must upgrade/reinstall the package once to enable this.
+
+Monitor buttons such as backlight off or volume are internal to the monitor and
+do not reach the Pi over HDMI; the backlight-off button keeps HDMI hot-plug
+asserted, so it will not trigger the disconnect timeout. See
+[hardware.md](hardware.md#safe-shutdown).
+
 ## Display app environment variables
 
-The C display app reads these environment variables at startup. The two socket
+The C display app reads these environment variables at startup. The root
+`photo-frame-hdmi-shutdown.service` also reads
+`PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` from the same file. The two socket
 paths are shared with the manager and must match the corresponding
 `config.toml` values; the fade/skip settings are display-only.
 
@@ -317,6 +336,7 @@ paths are shared with the manager and must match the corresponding
 | `PHOTO_FRAME_FADE_DURATION` | `1.5` | Fade duration between photos in seconds. `0` = instant cut (no fade). | Any non-negative float (e.g., `0`, `1.5`, `3`) |
 | `PHOTO_FRAME_SKIP_FRAMES` | `0` | Skip frames during fade to reduce CPU load. `0` = render every frame, `1` = render every 2nd frame, etc. | Any non-negative integer |
 | `PHOTO_FRAME_SCREEN_ASPECT` | unset | Physical panel aspect ratio (`width / height`). Set this when the display scaler accepts a different aspect mode than the panel (for example, a 3:2 panel driven at 1920x1080 needs `1.5`) so photos render at their true shape after scaling. | Positive float less than 100 |
+| `PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` | unset | Read by the root HDMI shutdown service. Cleanly powers off the Pi if the HDMI connector stays disconnected for this many seconds. Only arms after a display has been connected once, so booting headless is safe. `0` or unset disables. | Positive integer seconds |
 | `DISPLAY_SOCKET_PATH` | `/run/photo-frame/photo-frame.sock` | Socket to listen on for image paths (`IMG`). Must match `display_socket_path`. | Any valid absolute path |
 | `CONTROL_SOCKET_PATH` | `/run/photo-frame/control.sock` | Socket to listen on for control commands (`CLR`/`SHOW`/`RESUME`). Must match `control_socket_path`. | Any valid absolute path |
 

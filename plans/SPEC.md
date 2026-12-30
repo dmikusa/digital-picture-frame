@@ -424,6 +424,10 @@ The C app reads these optional variables at startup:
 - `PHOTO_FRAME_SCREEN_ASPECT`: physical panel width/height ratio for displays
   that scale a different aspect mode (for example a 3:2 panel driven at
   1920x1080 uses 1.5). Unset uses the selected mode's aspect.
+- `PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT`: positive seconds to wait before an
+  orderly shutdown when the HDMI connector stays disconnected. Read by the root
+  `photo-frame-hdmi-shutdown.service` from `display.env`. Disabled when unset/0;
+  only arms after HDMI has been connected at least once.
 - `DISPLAY_SOCKET_PATH`: image socket. Default
   `/run/photo-frame/photo-frame.sock`.
 - `CONTROL_SOCKET_PATH`: control socket. Default
