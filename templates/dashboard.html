@@ -13,10 +13,11 @@
     <h2>Configured Sources</h2>
     <p>{{ sources.len() }} remote source(s) configured</p>
 </div>
-{% for source in sources %}
+{% for row in sources %}
 <div class="card">
-    <h2>{{ source.name }}</h2>
-    <p class="muted">Type: {{ source.source_type }}</p>
+    <h2>{{ row.source.name }}</h2>
+    <p class="muted">Type: {{ row.source.source_type }}</p>
+    <p class="muted">Last refreshed: {{ row.last_refresh }}</p>
 </div>
 {% endfor %}
 {% endif %}

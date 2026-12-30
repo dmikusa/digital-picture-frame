@@ -28,7 +28,7 @@ use std::time::Duration;
 /// Acquire an exclusive PID lock at /tmp/photo-frame.lock.
 /// Returns the lock file (must be kept alive for the lock to hold).
 fn acquire_pid_lock() -> Result<std::fs::File, String> {
-    let lock_path = std::path::Path::new("/tmp/photo-frame.lock");
+    let lock_path = std::path::Path::new(photo_frame_manager::config_mode::MANAGER_PID_LOCK_PATH);
 
     // Check for stale lock file from a previous (crashed) instance.
     if lock_path.exists() {
@@ -136,6 +136,20 @@ fn main() {
         Some(p) => PathBuf::from(p),
         None => {
             print_help(&args[0]);
+            std::process::exit(1);
+        }
+    };
+
+    // Set up signal handling before taking the PID lock so the CLI can never
+    // send SIGUSR1 during startup before the default action is overridden.
+    let mut signals = match signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGUSR1,
+    ]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to set up signal handler: {}", e);
             std::process::exit(1);
         }
     };
@@ -255,20 +269,9 @@ fn main() {
         }
     }
 
-    // Shared shutdown flag
+    // Shared shutdown flag and config-mode toggle request flag.
     let shutdown = Arc::new(AtomicBool::new(false));
-
-    // Set up signal handling
-    let mut signals = match signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGINT,
-    ]) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("Failed to set up signal handler: {}", e);
-            std::process::exit(1);
-        }
-    };
+    let config_toggle = Arc::new(AtomicBool::new(false));
 
     // Spawn display thread
     let display_shutdown = shutdown.clone();
@@ -316,6 +319,7 @@ fn main() {
     let mode_runtime = photo_frame_manager::config_mode::ConfigModeRuntime {
         dedup_set: dedup_set.clone(),
         sync_trigger: sync_trigger.clone(),
+        toggle_requested: config_toggle.clone(),
     };
     let control_socket = config.control_socket_path.clone();
     let _mode_handle = std::thread::spawn(move || {
@@ -353,6 +357,10 @@ fn main() {
     // Wait for signal
     for sig in signals.forever() {
         match sig {
+            signal_hook::consts::SIGUSR1 => {
+                log::info!("Received SIGUSR1: requesting config mode toggle");
+                config_toggle.store(true, Ordering::Relaxed);
+            }
             signal_hook::consts::SIGTERM | signal_hook::consts::SIGINT => {
                 log::info!("Received signal {}, shutting down", sig);
                 shutdown.store(true, Ordering::Relaxed);

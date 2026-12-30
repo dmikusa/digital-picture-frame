@@ -803,6 +803,93 @@ fn status_without_sync_file_returns_empty_sync_object() {
 }
 
 #[test]
+fn sources_page_shows_last_refresh_and_errors_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let status_path = dir.path().join("sync-status.json");
+    std::fs::write(
+        &status_path,
+        r#"{
+            "sources": {
+                "Good": {"last_sync": 1609459100, "last_attempt": 1609459200, "state": "ok", "error": null},
+                "Bad": {"last_sync": null, "last_attempt": 1609459200, "state": "error", "error": "network down"}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let s = TestServer::start_with_status(
+        vec![
+            staged_source("dropbox", "Good", &[("access_token", "sl.good-secret")]),
+            staged_source("dropbox", "Bad", &[("access_token", "sl.bad-secret")]),
+            staged_source("dropbox", "Never", &[("access_token", "sl.never-secret")]),
+        ],
+        Some(status_path),
+    );
+
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("Last refreshed: 2021-01-01T00:00:00Z"),
+        "good source should show UTC refresh time: {page}"
+    );
+    assert!(
+        page.contains("Last refreshed: 2021-01-01T00:00:00Z (error: network down)"),
+        "failed source should show its error: {page}"
+    );
+    assert!(
+        page.contains("Last refreshed: Never"),
+        "unsynced source should show Never: {page}"
+    );
+    for secret in ["sl.good-secret", "sl.bad-secret", "sl.never-secret"] {
+        assert!(
+            !page.contains(secret),
+            "sources page leaked {secret}: {page}"
+        );
+    }
+
+    let dashboard = s.get("/").text().expect("read dashboard");
+    assert!(
+        dashboard.contains("Last refreshed: 2021-01-01T00:00:00Z (error: network down)"),
+        "dashboard source cards should show refresh info: {dashboard}"
+    );
+}
+
+#[test]
+fn sources_page_handles_missing_or_malformed_sync_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-status.json");
+    let s = TestServer::start_with_status(
+        vec![staged_source(
+            "dropbox",
+            "My Dropbox",
+            &[("access_token", "sl.secret")],
+        )],
+        Some(missing),
+    );
+    let response = s.get("/sources");
+    assert_eq!(response.status(), 200);
+    let page = response.text().expect("read sources page");
+    assert!(page.contains("My Dropbox"), "sources page: {page}");
+    assert!(page.contains("Last refreshed: Never"), "page: {page}");
+    drop(s);
+
+    let malformed = dir.path().join("sync-status.json");
+    std::fs::write(&malformed, "not json").unwrap();
+    let s = TestServer::start_with_status(
+        vec![staged_source(
+            "dropbox",
+            "My Dropbox",
+            &[("access_token", "sl.secret")],
+        )],
+        Some(malformed),
+    );
+    let response = s.get("/sources");
+    assert_eq!(response.status(), 200);
+    let page = response.text().expect("read sources page");
+    assert!(page.contains("Last refreshed: Never"), "page: {page}");
+    assert!(!page.contains("sl.secret"), "page leaked secret: {page}");
+}
+
+#[test]
 fn api_responses_redact_source_secrets() {
     let s = TestServer::start_with(vec![
         staged_source(

@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::config::{Config, RemoteSourceConfig};
-use crate::import::remote::SyncTrigger;
+use crate::import::remote::{last_refresh_summary_for, SyncStatus, SyncTrigger};
 use askama::Template;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -115,10 +115,16 @@ struct SourceChange {
     source_type: String,
 }
 
+/// A configured source plus its display-only sync summary for HTML pages.
+struct SourceRow<'a> {
+    source: &'a RemoteSourceConfig,
+    last_refresh: String,
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate<'a> {
-    sources: &'a Vec<RemoteSourceConfig>,
+    sources: &'a Vec<SourceRow<'a>>,
     has_changes: bool,
     usb_photo_count: usize,
 }
@@ -126,7 +132,7 @@ struct DashboardTemplate<'a> {
 #[derive(Template)]
 #[template(path = "sources.html")]
 struct SourcesTemplate<'a> {
-    sources: &'a Vec<RemoteSourceConfig>,
+    sources: &'a Vec<SourceRow<'a>>,
     has_changes: bool,
     usb_photo_count: usize,
 }
@@ -318,6 +324,27 @@ impl AdminServer {
         !config_changes(&self.initial_sources, &staged).is_empty()
     }
 
+    /// Load `sync-status.json` as typed data for display. Missing or malformed
+    /// files degrade to an empty status so pages still render.
+    fn load_sync_status(&self) -> SyncStatus {
+        let Some(path) = self.status_path.as_ref() else {
+            return SyncStatus::default();
+        };
+        SyncStatus::load(path)
+    }
+
+    /// Pair sources with their last-refresh summary for templates.
+    fn source_rows<'a>(&self, sources: &'a [RemoteSourceConfig]) -> Vec<SourceRow<'a>> {
+        let status = self.load_sync_status();
+        sources
+            .iter()
+            .map(|source| SourceRow {
+                source,
+                last_refresh: last_refresh_summary_for(status.sources.get(&source.name)),
+            })
+            .collect()
+    }
+
     pub fn run(&self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         let server =
             Server::http(format!("{}:{}", self.bind_addr, self.port)).map_err(io::Error::other)?;
@@ -452,8 +479,9 @@ impl AdminServer {
                 // staged-sources lock or hold it while writing the response.
                 let sources = lock_or_recover(&self.staged_sources).clone();
                 let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                let rows = self.source_rows(&sources);
                 serve_template(&DashboardTemplate {
-                    sources: &sources,
+                    sources: &rows,
                     has_changes,
                     usb_photo_count: self.usb_photo_count(),
                 })
@@ -461,8 +489,9 @@ impl AdminServer {
             (Method::Get, "/sources") => {
                 let sources = lock_or_recover(&self.staged_sources).clone();
                 let has_changes = !config_changes(&self.initial_sources, &sources).is_empty();
+                let rows = self.source_rows(&sources);
                 serve_template(&SourcesTemplate {
-                    sources: &sources,
+                    sources: &rows,
                     has_changes,
                     usb_photo_count: self.usb_photo_count(),
                 })
@@ -878,8 +907,9 @@ fn param<'a>(params: &'a HashMap<String, String>, key: &str) -> Option<&'a str> 
 }
 
 /// Placeholder substituted for sensitive parameter values in JSON API
-/// responses. Staging, validation, and the config file keep the real values.
-const REDACTED_PARAM: &str = "***";
+/// responses and CLI output. Staging, validation, and the config file keep the
+/// real values.
+pub(crate) const REDACTED_PARAM: &str = "***";
 
 /// Parameter names whose values must never appear in an API response. These
 /// carry Dropbox tokens, Google Drive API keys and OAuth secrets, and
@@ -903,9 +933,9 @@ fn is_sensitive_param(key: &str) -> bool {
 }
 
 /// Copy a source with every sensitive parameter value replaced by
-/// [`REDACTED_PARAM`]. Used only for JSON API responses; the staged values,
-/// validation, and config writes keep the real secrets.
-fn redact_source(source: &RemoteSourceConfig) -> RemoteSourceConfig {
+/// [`REDACTED_PARAM`]. Used for JSON API responses and default CLI output; the
+/// staged values, validation, and config writes keep the real secrets.
+pub(crate) fn redact_source(source: &RemoteSourceConfig) -> RemoteSourceConfig {
     let params = source
         .params
         .iter()
@@ -986,7 +1016,16 @@ fn validate_sources_with_usb(
     if sources.is_empty() && !has_usb_photos {
         return Err("Add at least one photo source before applying changes.".into());
     }
+    validate_sources_list(sources)
+}
 
+/// Validate source names, intervals, and provider credentials.
+///
+/// This is the shared per-entry rule set used by the admin UI at Finish time
+/// and by the offline `sources` CLI. It does not require the list to be
+/// non-empty; that policy belongs to the admin Finish flow (which also accepts
+/// the built-in USB source as an alternative).
+pub(crate) fn validate_sources_list(sources: &[RemoteSourceConfig]) -> Result<(), String> {
     let mut names = HashSet::new();
 
     for (index, source) in sources.iter().enumerate() {

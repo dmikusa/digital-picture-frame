@@ -53,6 +53,8 @@ pub fn run(args: Vec<String>) -> i32 {
         "guard" => command_guard(rest),
         "adopt" => command_adopt(rest),
         "keys" => command_keys(rest),
+        "config-mode" => crate::config_mode_cli::run(rest),
+        "sources" => crate::sources_cli::run(rest),
         other => {
             eprintln!("error: unknown command '{}'", other);
             print_help();
@@ -488,7 +490,9 @@ fn fail(err: &dyn Display) -> i32 {
 
 fn usage_error(message: &str) -> i32 {
     eprintln!("error: {}", message);
-    eprintln!("usage: photo-frame-update <install|rollback|list|status|gc|guard|keys> [options]");
+    eprintln!(
+        "usage: photo-frame-update <install|rollback|list|status|gc|guard|keys|config-mode|sources> [options]"
+    );
     EXIT_USAGE
 }
 
@@ -505,6 +509,11 @@ fn print_help() {
     println!("  gc                         Purge old release packages and directories");
     println!("  guard                      Confirm or revert an unconfirmed update");
     println!("  keys                       List trusted signing key IDs");
+    println!();
+    println!("Debug/troubleshooting commands:");
+    println!("  config-mode toggle         Toggle config mode on the running manager");
+    println!("  sources <subcommand>       Inspect or edit remote sources in config.toml");
+    println!("                             (run 'sources --help' for subcommands)");
     println!();
     println!("Options:");
     println!("  --sha256 <hex>        Expected package hash (required for HTTPS URLs)");

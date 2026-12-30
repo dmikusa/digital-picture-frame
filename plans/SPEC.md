@@ -32,7 +32,9 @@ primitives. There is no async runtime (no tokio) and no third-party CSV parser.
 - Spawns four worker threads: display, USB watcher/import, config mode/admin, and
   remote sync.
 - Waits for `SIGTERM`/`SIGINT`, sets a shared shutdown flag, sleeps 200ms, and
-  exits without joining workers.
+  exits without joining workers. `SIGUSR1` sets an atomic config-mode toggle
+  flag consumed by the config-mode thread; `photo-frame-update config-mode
+  toggle` delivers it using the PID in `/tmp/photo-frame.lock` (debug tool).
 
 ### 1.2 Display Thread
 
@@ -102,7 +104,9 @@ The scheduler runs in its own `std::thread` and pulls photos from configured
 - Per-source status is written to `{photos_dir}/sync-status.json` after every
   attempt (see `docs/config.md`). `last_sync` records the time a sync completed
   successfully, is reloaded at startup so it survives a restart, and is the
-  scheduling fallback when the cursor is opaque.
+  scheduling fallback when the cursor is opaque. "Last refreshed" shown in the
+  UI and CLI is `last_attempt` (falling back to `last_sync`) in UTC, with the
+  last error appended on failure, or `Never` when no attempt exists.
 
 #### Supported sources
 
@@ -308,12 +312,22 @@ idle timeout) and on shutdown.
   summarizes adds, updates, and removals, explains that changes are not applied
   yet, and offers Apply Changes or Revert Changes (restoring the saved sources).
   `POST /api/finish` validates every entry and atomically rewrites `config.toml`
-  (temp file created with mode 0600 in the same directory, then `rename()`); at
+  (temp file created with mode 0600 in the same directory, then `rename()`,
+  preserving the existing file's owner/group); at
   least one active source is required (a configured remote source or USB photos
   in the index). A validation failure returns 400 and a save failure returns 500;
   either way the server keeps running with `finished` false so the user can fix
   the problem and retry. Leaving config mode without finishing writes nothing,
   and leaving after a successful finish does not write the file a second time.
+- Sources and Dashboard show each remote source's **Last refreshed** value from
+  `sync-status.json` (UTC, `Never` if absent, with the error when the last
+  attempt failed); a missing or malformed status file does not break the pages.
+- Debug CLI `photo-frame-update sources list|show|add|update|delete` edits
+  `config.toml` directly and atomically, preserving unrelated settings and file
+  ownership/mode, using the same validation and redaction rules as the UI.
+  Sensitive values are redacted in `show` unless `--show-secrets`; delete
+  removes the source's local photos by default (`--keep-photos` skips it) and
+  refuses `usb`. See `docs/running.md`.
 - The built-in **USB** source is always shown on Sources. It is
   **Active** when the index contains at least one `usb`-sourced photo and
   **Not setup** otherwise. Sources shows the USB photo count; when there are
@@ -737,8 +751,9 @@ segments), `askama` (templates), `serde_urlencoded`/`form_urlencoded` (forms).
   cursor (or with clock skew) is covered by the 2-second overlap but may be
   re-listed. Unknown source types are skipped by the scheduler.
 - **Config mode is USB-triggered** after the first setup; there is no on-screen
-  menu or button. It also needs the display app's control socket and retries
-  every 2 seconds if the app is not ready.
+  menu or button, though the debug `photo-frame-update config-mode toggle`
+  command can toggle it from SSH. It also needs the display app's control socket
+  and retries every 2 seconds if the app is not ready.
 - **First-sync progress is not reported on screen.** The screen is static until
   photos appear; per-source status is available from `/api/status`.
 - **Imports are serialized.** A very large USB drive or remote batch blocks

@@ -52,6 +52,9 @@ const RESUME_LOG_EVERY: u32 = 15;
 /// cannot show it would lock the user out of setup.
 pub const SETUP_CREDENTIALS_PATH: &str = "/tmp/photo-frame-setup.txt";
 
+/// PID lock file owned by the running manager.
+pub const MANAGER_PID_LOCK_PATH: &str = "/tmp/photo-frame.lock";
+
 /// How often the first-sync screen checks the index for newly synced photos.
 const FIRST_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -685,6 +688,52 @@ impl ConfigEnvironment {
         self.resume_slideshow();
     }
 
+    /// Consume a pending CLI/SIGUSR1 toggle request, if any.
+    ///
+    /// Returns true when a toggle was handled. Only the config-mode thread
+    /// mutates state; the signal path merely sets `flag`.
+    fn check_toggle_request(&mut self, flag: &AtomicBool, fallback_ip: &str) -> bool {
+        if !flag.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        self.toggle_config_mode(fallback_ip);
+        true
+    }
+
+    /// Toggle config mode without saving staged changes.
+    ///
+    /// From slideshow, first-sync, or importing states this enters config mode
+    /// (or queues a retry if entry fails). From config mode or a pending entry
+    /// it leaves without saving; the existing empty-frame guard still keeps the
+    /// setup screen up when there is nothing else to display.
+    fn toggle_config_mode(&mut self, fallback_ip: &str) {
+        if matches!(
+            &self.state,
+            ConfigState::ConfigMode | ConfigState::PendingConfigMode { .. }
+        ) {
+            log::info!("Config-mode toggle requested: leaving without saving");
+            self.leave_config_mode(false, fallback_ip);
+            if matches!(
+                &self.state,
+                ConfigState::ConfigMode | ConfigState::PendingConfigMode { .. }
+            ) {
+                log::info!("Config-mode toggle: staying in config mode (no photos to display)");
+            } else {
+                log::info!("Config-mode toggle: left config mode");
+            }
+        } else {
+            log::info!("Config-mode toggle requested: entering config mode");
+            self.begin_config_mode(fallback_ip);
+            match &self.state {
+                ConfigState::ConfigMode => log::info!("Config-mode toggle: entered config mode"),
+                ConfigState::PendingConfigMode { .. } => {
+                    log::warn!("Config-mode toggle: entry failed; will retry");
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Draw a simple status screen (importing, waiting for first sync, ...).
     fn show_status_screen(&mut self, title: &str, lines: &[&str]) {
         // This screen pauses the slideshow, so any queued RESUME is obsolete.
@@ -811,6 +860,8 @@ pub fn detect_fallback_ip() -> String {
 pub struct ConfigModeRuntime {
     pub dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
     pub sync_trigger: Arc<SyncTrigger>,
+    /// Set by the manager signal loop on SIGUSR1 and consumed here.
+    pub toggle_requested: Arc<AtomicBool>,
 }
 
 /// Runs the config-mode state machine in a dedicated thread.
@@ -831,6 +882,7 @@ pub fn run_config_mode_loop(
     let mut env = ConfigEnvironment::new(config, &control_socket_path, config_path)
         .with_dedup_set(runtime.dedup_set)
         .with_sync_trigger(runtime.sync_trigger);
+    let toggle_requested = runtime.toggle_requested;
 
     match startup {
         DisplayMode::Slideshow => {
@@ -871,6 +923,11 @@ pub fn run_config_mode_loop(
                 }
             }
             break;
+        }
+
+        // Handle a config-mode toggle requested via SIGUSR1 / the CLI.
+        if env.check_toggle_request(&toggle_requested, &fallback_ip) {
+            continue;
         }
 
         // Check if the user finished setup or the session timed out.
@@ -1465,6 +1522,111 @@ mod tests {
             env.resume_pending.is_none(),
             "showing a status screen pauses the slideshow"
         );
+    }
+
+    #[test]
+    fn toggle_from_normal_enters_config_and_back_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        fs::write(photos_dir.join("index-0-1.csv"), "").unwrap();
+        let mut env = test_env(dir.path(), sample_config(photos_dir));
+        let flag = AtomicBool::new(true);
+
+        // A true flag is consumed and enters config mode from slideshow.
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+        assert!(!flag.load(Ordering::Relaxed), "toggle flag is consumed");
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(env.server.is_some());
+        assert!(env.credentials_path.exists());
+
+        // A second toggle leaves without saving and resumes the slideshow.
+        flag.store(true, Ordering::Relaxed);
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+        assert_eq!(env.state, ConfigState::Normal);
+        assert!(env.server.is_none());
+        assert!(!env.credentials_path.exists());
+        assert!(!dir.path().join("config.toml").exists());
+        assert!(
+            env.resume_pending.is_some(),
+            "the failed resume is queued for retry"
+        );
+    }
+
+    #[test]
+    fn toggle_from_first_sync_enters_config_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut env = test_env(dir.path(), sample_config(photos_dir));
+        env.enter_first_sync();
+        assert_eq!(env.state, ConfigState::FirstSync);
+
+        let flag = AtomicBool::new(true);
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(env.server.is_some());
+        env.stop_server();
+    }
+
+    #[test]
+    fn toggle_from_pending_config_mode_exits_when_photos_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        fs::write(photos_dir.join("index-0-1.csv"), "").unwrap();
+        let mut env = test_env(dir.path(), sample_config(photos_dir));
+        env.state = ConfigState::PendingConfigMode {
+            retry_at: Instant::now() + Duration::from_secs(10),
+        };
+
+        let flag = AtomicBool::new(true);
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+
+        assert_eq!(env.state, ConfigState::Normal);
+        assert!(env.server.is_none());
+    }
+
+    #[test]
+    fn toggle_on_empty_frame_keeps_config_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut config = sample_config(photos_dir);
+        config.remote_sources.clear();
+        let mut env = test_env(dir.path(), config);
+        env.enter_config_mode("127.0.0.1").unwrap();
+        assert_eq!(env.state, ConfigState::ConfigMode);
+
+        let flag = AtomicBool::new(true);
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+
+        assert_eq!(env.state, ConfigState::ConfigMode);
+        assert!(
+            env.server.is_some(),
+            "an empty frame has nothing else to display"
+        );
+        env.stop_server();
+    }
+
+    #[test]
+    fn toggle_on_empty_pending_frame_stays_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_dir = dir.path().join("photos");
+        fs::create_dir(&photos_dir).unwrap();
+        let mut config = sample_config(photos_dir);
+        config.remote_sources.clear();
+        let mut env = test_env(dir.path(), config);
+        env.state = ConfigState::PendingConfigMode {
+            retry_at: Instant::now() + Duration::from_secs(10),
+        };
+
+        let flag = AtomicBool::new(true);
+        assert!(env.check_toggle_request(&flag, "127.0.0.1"));
+
+        assert!(matches!(env.state, ConfigState::PendingConfigMode { .. }));
+        assert!(env.server.is_none());
     }
 
     #[test]

@@ -222,14 +222,20 @@ photo-frame-update status
 photo-frame-update gc
 photo-frame-update guard [--grace-seconds N]
 photo-frame-update keys
+photo-frame-update config-mode toggle
+photo-frame-update sources <list|show|add|update|delete> [options]
 ```
 
 The internal `adopt <version> <sequence>` command exists for the release package
 postinst; it is not shown in help and is not part of the normal operator flow.
 
-`keys` is the only command that works without root; it only reads the compiled
-key list. The others read root-only state under `/var/lib/photo-frame/update` or
-change the install, so run them with `sudo`.
+`keys` only reads the compiled key list, and `sources` reads/writes the config
+file directly (no root needed when the caller can read and write it).
+`config-mode toggle` signals the running manager, so run it as root or the
+service user. The other update commands read root-only state under
+`/var/lib/photo-frame/update` or change the install, so run them with `sudo`.
+`config-mode` and `sources` are debug/troubleshooting tools; see
+[running.md](running.md#debugtroubleshooting-cli).
 
 Exit codes are `0` on success, `1` on an install or verification failure, and `2`
 on a usage error.

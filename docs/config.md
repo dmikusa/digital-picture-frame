@@ -192,6 +192,13 @@ Its sync cursor is also removed, so re-adding the source later can import the
 photos again. Reverting or leaving config mode without applying keeps all
 photos.
 
+For debug/troubleshooting from SSH, `photo-frame-update sources` can list, show,
+add, update, or delete remote sources directly in `config.toml`; `delete`
+removes the source's local photos by default (`--keep-photos` skips that).
+Config writes preserve unrelated settings, the file owner/group, and mode 0600
+so a `sudo` edit does not leave the file unreadable by the service user. See
+[running.md](running.md#debugtroubleshooting-cli).
+
 > **Prefer a Dropbox refresh token over a static access token.** Dropbox access
 > tokens expire after a few hours. A static `access_token` that expires stops
 > sync until the config is updated, while a `refresh_token` + `app_key` +
@@ -215,7 +222,11 @@ dropped when the scheduler reloads the config.
 
 Config mode runs when the frame needs setup. It starts automatically on a fresh
 frame (no photos and no remote sources), after a USB drive is imported, or when
-a USB drive is inserted during an existing session.
+a USB drive is inserted during an existing session. For debugging, a running
+manager can also be toggled into or out of config mode from an SSH session with
+`photo-frame-update config-mode toggle`; leaving via the toggle discards staged
+changes without saving. See
+[running.md](running.md#debugtroubleshooting-cli).
 
 | Startup condition | Screen |
 |-------------------|--------|
@@ -291,7 +302,15 @@ The remote sync scheduler writes `<photos_dir>/sync-status.json`:
 `last_sync` is the Unix time of the last successful sync. It is written after
 every attempt, reloaded at startup so it survives a manager restart, and used as
 the scheduling fallback when the source's cursor is opaque (a `dbx:` or
-`gdrive:` provider cursor carries no timestamp of its own).
+`gdrive:` provider cursor carries no timestamp of its own). `last_attempt` is
+the time of the most recent attempt, whether it succeeded or failed; `state` is
+`ok` or `error` and `error` carries the last failure message.
+
+The admin UI Sources and Dashboard pages and the debug CLI's `sources list` and
+`sources show` commands display a consistent **Last refreshed** value: the
+`last_attempt` time (falling back to `last_sync` when there is no attempt
+timestamp), formatted in UTC, with the error appended when the last attempt
+failed. Sources with no recorded attempt show `Never`.
 
 The admin API exposes it at `GET /api/status`, together with the staged sources:
 

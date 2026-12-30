@@ -659,6 +659,65 @@ pub struct SourceStatus {
     pub error: Option<String>,
 }
 
+/// Shown when a source has no recorded sync attempt yet.
+pub const NEVER_REFRESHED: &str = "Never";
+
+/// Format Unix seconds as a UTC timestamp (`2021-01-01T00:00:00Z`).
+pub fn format_unix_utc(timestamp: u64) -> String {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| timestamp.to_string())
+}
+
+impl SourceStatus {
+    /// The time a source was last refreshed for display: the most recent
+    /// attempt, falling back to the last successful sync when no attempt
+    /// timestamp was recorded.
+    pub fn last_refreshed_at(&self) -> Option<u64> {
+        self.last_attempt.or(self.last_sync)
+    }
+
+    /// Formatted last-refresh time in UTC, or `Never`.
+    pub fn last_refreshed_display(&self) -> String {
+        match self.last_refreshed_at() {
+            Some(timestamp) => format_unix_utc(timestamp),
+            None => NEVER_REFRESHED.to_string(),
+        }
+    }
+
+    /// Error message from the last attempt, only when that attempt failed.
+    pub fn last_refresh_error(&self) -> Option<String> {
+        if self.state != SyncState::Error {
+            return None;
+        }
+        let message = self
+            .error
+            .clone()
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| "sync failed".to_string());
+        Some(message.replace(['\r', '\n'], " "))
+    }
+
+    /// One-line summary shared by the CLI and the admin UI: the UTC refresh
+    /// time (or `Never`), with the last error appended when the last attempt
+    /// failed.
+    pub fn last_refresh_summary(&self) -> String {
+        let when = self.last_refreshed_display();
+        match self.last_refresh_error() {
+            Some(error) => format!("{when} (error: {error})"),
+            None => when,
+        }
+    }
+}
+
+/// Summary for a source that may not have an entry in `sync-status.json`.
+pub fn last_refresh_summary_for(status: Option<&SourceStatus>) -> String {
+    match status {
+        Some(status) => status.last_refresh_summary(),
+        None => NEVER_REFRESHED.to_string(),
+    }
+}
+
 /// The whole status document. Shapes the JSON as `{"sources": {name: {...}}}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStatus {
@@ -1621,6 +1680,48 @@ mod tests {
         // Polling again without touching the file is a no-op.
         assert!(!reloader.modified());
         assert!(reloader.poll().is_none());
+    }
+
+    #[test]
+    fn test_source_status_last_refresh_formatting() {
+        let never = SourceStatus::default();
+        assert_eq!(never.last_refreshed_at(), None);
+        assert_eq!(never.last_refreshed_display(), "Never");
+        assert_eq!(never.last_refresh_summary(), "Never");
+
+        let ok = SourceStatus {
+            last_sync: Some(1_609_459_100),
+            last_attempt: Some(1_609_459_200),
+            state: SyncState::Ok,
+            error: None,
+        };
+        assert_eq!(ok.last_refreshed_at(), Some(1_609_459_200));
+        assert_eq!(ok.last_refreshed_display(), "2021-01-01T00:00:00Z");
+        assert_eq!(ok.last_refresh_summary(), "2021-01-01T00:00:00Z");
+        assert_eq!(ok.last_refresh_error(), None);
+
+        // Fall back to last_sync when no attempt timestamp exists.
+        let fallback = SourceStatus {
+            last_sync: Some(1_609_459_200),
+            last_attempt: None,
+            state: SyncState::Ok,
+            error: None,
+        };
+        assert_eq!(fallback.last_refreshed_display(), "2021-01-01T00:00:00Z");
+
+        let failed = SourceStatus {
+            last_sync: None,
+            last_attempt: Some(1_609_459_200),
+            state: SyncState::Error,
+            error: Some("network\ndown".to_string()),
+        };
+        assert_eq!(
+            failed.last_refresh_summary(),
+            "2021-01-01T00:00:00Z (error: network down)"
+        );
+
+        assert_eq!(last_refresh_summary_for(None), "Never");
+        assert_eq!(last_refresh_summary_for(Some(&ok)), "2021-01-01T00:00:00Z");
     }
 
     #[test]
