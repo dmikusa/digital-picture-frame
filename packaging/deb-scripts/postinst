@@ -281,11 +281,13 @@ case "$1" in
     # no pending update, so it is always safe to enable.
     systemctl enable photo-frame-display.service
     systemctl enable photo-frame-manager.service
+    systemctl enable photo-frame-hdmi-shutdown.service
     systemctl enable photo-frame-update-guard.service
 
     # Start services on fresh install
     systemctl start photo-frame-display.service || true
     systemctl start photo-frame-manager.service || true
+    systemctl start photo-frame-hdmi-shutdown.service || true
     systemctl start photo-frame-update-guard.service || true
     ;;
 

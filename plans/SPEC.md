@@ -388,6 +388,10 @@ TOML file, path passed on the command line. Fields:
 - `batch_delete_size` (default 20)
 - `log_max_size` (default 262144 bytes)
 - `log_max_files` (default 2)
+- `shutdown_on_hdmi_disconnect_seconds` (default 0; positive seconds to wait
+  before an orderly shutdown when the HDMI connector stays disconnected; read
+  by the root `photo-frame-hdmi-shutdown.service`, which always arms only after
+  HDMI has been connected at least once)
 - `remote_sources` (optional array)
 
 See `docs/config.md` for the full reference and source parameters.

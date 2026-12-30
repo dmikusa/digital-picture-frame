@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         batch_delete_size: 20,
         log_max_size: 262_144,
         log_max_files: 2,
+        shutdown_on_hdmi_disconnect_seconds: 0,
         remote_sources: Vec::new(),
     };
     photo_frame_manager::config::save_config_atomic(&config_path, &base)?;

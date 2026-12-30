@@ -43,3 +43,29 @@ Forcing a custom lower-refresh mode (for example 1920×1280 at 58 Hz) to get
 under the pixel-clock limit is not reliable: the monitor's scaler may reject
 the custom timing. Pi 4 and newer boards have higher HDMI limits and can drive
 such panels at their native mode directly.
+
+## Safe shutdown
+
+The photo-frame services run as the unprivileged `photo-frame` user, so the
+Debian package installs a small root-only service,
+`photo-frame-hdmi-shutdown.service`, for orderly shutdowns. App-only update
+bundles do not install this unit or the updated manager binary's watcher mode,
+so an existing frame needs a package upgrade or reinstall once to enable it.
+
+The supported automatic trigger is **HDMI disconnect**: set
+`shutdown_on_hdmi_disconnect_seconds = 30` in `/etc/photo-frame/config.toml`. If
+the HDMI connector remains `disconnected`
+for that many seconds, the root service queues `systemctl poweroff --no-block`.
+The service only arms after seeing the connector `connected` once, so booting
+without a display does not trigger shutdown. Reconnecting before the timeout
+cancels it. Because the monitor is off, wait a little longer than the configured
+timeout before removing power.
+
+Most portable-monitor buttons (screen/backlight on/off, volume) are handled
+inside the monitor's scaler and do not send anything back over HDMI. The
+backlight-off button keeps HDMI hot-plug asserted, so it does not trigger the
+disconnect timeout. Without a wired GPIO button, HDMI disconnect is the
+practical trigger.
+
+From SSH, `sudo poweroff` is also safe; wait for the Pi to halt before removing
+power.

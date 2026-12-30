@@ -71,6 +71,10 @@ pub struct Config {
     pub log_max_size: usize,
     #[serde(default = "default_log_max_files")]
     pub log_max_files: usize,
+    /// Optional delay in seconds before an orderly shutdown after HDMI stays
+    /// disconnected. `0` disables the watcher.
+    #[serde(default)]
+    pub shutdown_on_hdmi_disconnect_seconds: u64,
     #[serde(default)]
     pub remote_sources: Vec<RemoteSourceConfig>,
 }
@@ -217,7 +221,7 @@ impl fmt::Display for Config {
         let (w, h) = self.resolution();
         write!(
             f,
-            "Config {{ photos_dir: {}, display_socket_path: {}, control_socket_path: {}, resolution: {}x{}, aspect_ratio_mode: {:?}, batch_delete_size: {}, log_max_size: {}, log_max_files: {}, remote_sources: {} }}",
+            "Config {{ photos_dir: {}, display_socket_path: {}, control_socket_path: {}, resolution: {}x{}, aspect_ratio_mode: {:?}, batch_delete_size: {}, log_max_size: {}, log_max_files: {}, shutdown_on_hdmi_disconnect_seconds: {}, remote_sources: {} }}",
             self.photos_dir.display(),
             self.display_socket_path.display(),
             self.control_socket_path.display(),
@@ -227,6 +231,7 @@ impl fmt::Display for Config {
             self.batch_delete_size,
             self.log_max_size,
             self.log_max_files,
+            self.shutdown_on_hdmi_disconnect_seconds,
             self.remote_sources.len()
         )
     }
@@ -252,6 +257,7 @@ mod tests {
             batch_delete_size: 10,
             log_max_size: 2048,
             log_max_files: 3,
+            shutdown_on_hdmi_disconnect_seconds: 30,
             remote_sources: vec![RemoteSourceConfig {
                 source_type: "immich".to_string(),
                 name: "test-source".to_string(),
@@ -272,6 +278,7 @@ aspect_ratio_mode = "fit"
 batch_delete_size = 10
 log_max_size = 131072
 log_max_files = 3
+shutdown_on_hdmi_disconnect_seconds = 45
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.photos_dir, PathBuf::from("/tmp/photos"));
@@ -288,6 +295,7 @@ log_max_files = 3
         assert_eq!(config.batch_delete_size, 10);
         assert_eq!(config.log_max_size, 131_072);
         assert_eq!(config.log_max_files, 3);
+        assert_eq!(config.shutdown_on_hdmi_disconnect_seconds, 45);
     }
 
     #[test]
@@ -311,6 +319,7 @@ native_resolution = "800x600"
         assert_eq!(config.batch_delete_size, 20);
         assert_eq!(config.log_max_size, 262_144);
         assert_eq!(config.log_max_files, 2);
+        assert_eq!(config.shutdown_on_hdmi_disconnect_seconds, 0);
     }
 
     #[test]
@@ -404,6 +413,7 @@ native_resolution = "1024x768"
         assert_eq!(loaded.photos_dir, config.photos_dir.canonicalize().unwrap());
         assert_eq!(loaded.native_resolution, "1024x768");
         assert_eq!(loaded.batch_delete_size, 10);
+        assert_eq!(loaded.shutdown_on_hdmi_disconnect_seconds, 30);
         assert_eq!(loaded.remote_sources.len(), 1);
         assert_eq!(loaded.remote_sources[0].source_type, "immich");
         assert_eq!(loaded.remote_sources[0].name, "test-source");

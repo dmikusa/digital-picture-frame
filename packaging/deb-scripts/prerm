@@ -22,6 +22,7 @@ case "$1" in
     # Stop services before removal. The guard is oneshot, but stopping it keeps
     # a run in progress from racing the removal.
     systemctl stop photo-frame-update-guard.service || true
+    systemctl stop photo-frame-hdmi-shutdown.service || true
     systemctl stop photo-frame-display.service || true
     systemctl stop photo-frame-manager.service || true
     ;;

@@ -807,6 +807,12 @@ pub fn detect_fallback_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+/// Shared handles passed from the manager into the config-mode thread.
+pub struct ConfigModeRuntime {
+    pub dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
+    pub sync_trigger: Arc<SyncTrigger>,
+}
+
 /// Runs the config-mode state machine in a dedicated thread.
 pub fn run_config_mode_loop(
     config: Config,
@@ -814,8 +820,7 @@ pub fn run_config_mode_loop(
     control_socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
     event_rx: mpsc::Receiver<MountEvent>,
-    dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
-    sync_trigger: Arc<SyncTrigger>,
+    runtime: ConfigModeRuntime,
 ) -> io::Result<()> {
     let fallback_ip = detect_fallback_ip();
 
@@ -824,8 +829,8 @@ pub fn run_config_mode_loop(
     let startup = desired_mode(valid_count, !config.remote_sources.is_empty());
 
     let mut env = ConfigEnvironment::new(config, &control_socket_path, config_path)
-        .with_dedup_set(dedup_set)
-        .with_sync_trigger(sync_trigger);
+        .with_dedup_set(runtime.dedup_set)
+        .with_sync_trigger(runtime.sync_trigger);
 
     match startup {
         DisplayMode::Slideshow => {
@@ -947,6 +952,7 @@ mod tests {
             batch_delete_size: 10,
             log_max_size: 2048,
             log_max_files: 3,
+            shutdown_on_hdmi_disconnect_seconds: 0,
             remote_sources: vec![RemoteSourceConfig {
                 source_type: "immich".to_string(),
                 name: "test-source".to_string(),

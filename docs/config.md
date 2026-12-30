@@ -2,7 +2,7 @@
 
 ## Manager config (`config.toml`)
 
-The manager reads `config.toml` at startup. All paths are resolved to absolute paths.
+The manager and the root HDMI shutdown service read `config.toml` at startup. All paths are resolved to absolute paths.
 
 ```toml
 # Required: directory where photos are stored and imported.
@@ -51,6 +51,12 @@ log_max_size = 262144
 # When the current log exceeds log_max_size, it is rotated and older files are purged.
 # Default: 2
 log_max_files = 2
+
+# Optional: shut down cleanly if the HDMI connector stays disconnected for
+# this many seconds. 0 disables it. Only arms after a display has been
+# connected once, so booting without HDMI is safe.
+# Default: 0
+# shutdown_on_hdmi_disconnect_seconds = 30
 ```
 
 ### Config field reference
@@ -65,6 +71,7 @@ log_max_files = 2
 | `batch_delete_size` | No | `20` | Any positive integer (> 0) |
 | `log_max_size` | No | `262144` | Any positive integer (bytes) |
 | `log_max_files` | No | `2` | Any positive integer (>= 1) |
+| `shutdown_on_hdmi_disconnect_seconds` | No | `0` | Any non-negative integer seconds; `0` disables |
 
 ## Remote photo sources
 
@@ -305,6 +312,23 @@ validation, and the saved `config.toml` keep the real values.
 
 If the status file is missing or unreadable, `sync` is an empty object. The
 endpoint requires the config-mode basic-auth password.
+
+## Safe shutdown
+
+The Debian package installs a small root service,
+`photo-frame-hdmi-shutdown.service`, which watches the DRM HDMI connector
+status. Setting `shutdown_on_hdmi_disconnect_seconds` in
+`/etc/photo-frame/config.toml` (for example `30` seconds) makes it queue
+`systemctl poweroff --no-block` after the connector stays disconnected for that
+long. The service is root-only so the unprivileged manager needs no sudoers
+rule or privileged helper. It and the updated `photo-frame-manager` binary are
+installed by the Debian package, not by app-only update bundles, so an existing
+frame must upgrade/reinstall the package once to enable this.
+
+Monitor buttons such as backlight off or volume are internal to the monitor and
+do not reach the Pi over HDMI; the backlight-off button keeps HDMI hot-plug
+asserted, so it will not trigger the disconnect timeout. See
+[hardware.md](hardware.md#safe-shutdown).
 
 ## Display app environment variables
 

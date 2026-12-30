@@ -316,7 +316,8 @@ into staging, then flips one symlink.
    `key_id`, `source`, and `started_at`.
 9. Create a temporary symlink and rename it over `/opt/photo-frame/current`.
    That rename is the activation point.
-10. Restart `photo-frame-display.service` and `photo-frame-manager.service`.
+10. Restart `photo-frame-display.service`, `photo-frame-manager.service`, and
+    `photo-frame-hdmi-shutdown.service`.
 11. Run the health check for up to 30 seconds.
 12. On success, set `current` to the new version, record the old version as
     `previous` (when different), set `last_good`, raise the sequence floor,

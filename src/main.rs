@@ -19,7 +19,7 @@ use photo_frame_manager::import;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,21 @@ fn print_help(name: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // Standalone root service for the optional HDMI-disconnect shutdown trigger.
+    if args.get(1).map(String::as_str) == Some("--watch-hdmi-shutdown") {
+        let Some(config_path) = args.get(2) else {
+            eprintln!("Error: --watch-hdmi-shutdown requires <config.toml>");
+            std::process::exit(1);
+        };
+        if let Err(e) =
+            photo_frame_manager::shutdown::run_hdmi_shutdown_service(Path::new(config_path))
+        {
+            eprintln!("HDMI shutdown watcher error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Parse optional flags
     let mut import_dir: Option<PathBuf> = None;
@@ -298,8 +313,10 @@ fn main() {
     let mode_config = config.clone();
     let mode_config_path = config_path.clone();
     let mode_shutdown = shutdown.clone();
-    let mode_dedup_set = dedup_set.clone();
-    let mode_sync_trigger = sync_trigger.clone();
+    let mode_runtime = photo_frame_manager::config_mode::ConfigModeRuntime {
+        dedup_set: dedup_set.clone(),
+        sync_trigger: sync_trigger.clone(),
+    };
     let control_socket = config.control_socket_path.clone();
     let _mode_handle = std::thread::spawn(move || {
         if let Err(e) = photo_frame_manager::config_mode::run_config_mode_loop(
@@ -308,8 +325,7 @@ fn main() {
             control_socket,
             mode_shutdown,
             event_rx,
-            mode_dedup_set,
-            mode_sync_trigger,
+            mode_runtime,
         ) {
             log::error!("Config mode error: {}", e);
         }
