@@ -14,52 +14,58 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Signed, app-only release updates.
+//! Signed, app-only release updates using unique Debian release packages.
 //!
 //! The layout is deliberately small and power-loss friendly:
 //!
 //! ```text
 //! /opt/photo-frame/
-//!   releases/<version>/{manifest.json,bin/...}
+//!   releases/<version>/{bin/...,systemd/...}
 //!   current -> releases/<version>      (symlink, replaced with rename)
 //!   .staging/                          (same filesystem, never active)
+//! /etc/systemd/system/photo-frame-*.service -> /opt/photo-frame/current/systemd/...
 //! /var/lib/photo-frame/update/{state.json,update.log}
 //! ```
 //!
-//! A bundle is a `.tar.gz` with `manifest.json` and `bin/photo-frame-{manager,
-//! display,update}`. It is accompanied by `<bundle>.sha256` and
-//! `<bundle>.sha256.sig`; the latter is an OpenSSH Ed25519 signature over the
-//! exact bytes of the checksum file. Nothing is extracted or activated until
-//! the signature, sidecar checksum, and caller-supplied checksum all match.
+//! Each release is a Debian package named
+//! `photo-frame-release-<sanitized-version>`, so installing a new release
+//! leaves old release packages installed for instant rollback. The `.deb` is
+//! accompanied by `<package>.deb.sha256` and `<package>.deb.sha256.sig`; the
+//! latter is an OpenSSH Ed25519 signature over the exact bytes of the checksum
+//! file. Nothing is installed or activated until the signature, sidecar
+//! checksum, caller-supplied checksum, and package metadata all pass.
+//! Systemd unit symlinks point through `current`, so flipping the symlink
+//! switches binaries and units atomically.
 
-mod archive;
 mod audit;
+mod backend;
 mod checksum;
 mod cli;
 mod health;
 mod install;
 mod keys;
+mod package;
 mod signature;
 mod ssh_signature;
 mod state;
+mod systemd;
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::PathBuf;
 
-pub use archive::{
-    extract_bundle, read_manifest, verify_bundle_tree, Manifest, ManifestFile, REQUIRED_BINARIES,
-};
 pub use audit::{append_audit, AuditRecord};
+pub use backend::{RealBackend, SystemBackend};
 pub use checksum::{is_sha256_hex, parse_sidecar, sha256_file, sha256_hex, Sidecar};
 pub use cli::run;
 pub use health::{HealthCheck, HealthMode, Services, CONTROL_SOCKET, DISPLAY_SOCKET};
 pub use install::{
-    activate, current_version, gc, guard, install, list_releases, rollback, status, GcReport,
-    GuardAction, GuardReport, InstallOptions, InstallReport, ReleaseInfo, RollbackReport,
-    StatusReport,
+    activate, adopt, current_version, gc, guard, install, list_releases, rollback, status,
+    AdoptReport, GcReport, GuardAction, GuardReport, InstallOptions, InstallReport, ReleaseInfo,
+    RollbackReport, StatusReport,
 };
 pub use keys::{TrustedKey, TRUSTED_KEYS};
+pub use package::{release_package_name, PackageMetadata};
 pub use signature::{verify_signature, VerifiedSignature};
 pub use state::{Pending, State};
 
@@ -70,21 +76,23 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/photo-frame/update";
 /// Production audit log, kept beside state on persistent storage because
 /// `/var/log` may be a tmpfs (for example DietPi's RAMlog).
 pub const DEFAULT_LOG_PATH: &str = "/var/lib/photo-frame/update/update.log";
+/// Production systemd unit directory.
+pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
 
 /// Errors from update verification and installation.
 ///
 /// Variants are intentionally coarse: callers only need to tell a rejected
-/// bundle (`Unsupported`/`Verification`) from a local failure
+/// package (`Unsupported`/`Verification`) from a local failure
 /// (`Io`/`State`/`Health`) and from usage mistakes.
 #[derive(Debug)]
 pub enum UpdateError {
-    /// Local filesystem failure.
+    /// Local filesystem or package-manager failure.
     Io(String),
-    /// Signature, checksum, or manifest/hash verification failed.
+    /// Signature, checksum, or package metadata verification failed.
     Verification(String),
-    /// Well-formed but unacceptable: wrong arch, downgrade, unknown format.
+    /// Well-formed but unacceptable: wrong arch, wrong package name, downgrade.
     Unsupported(String),
-    /// Downloading a remote bundle failed.
+    /// Downloading a remote package failed.
     Network(String),
     /// The update state file is missing, corrupt, or inconsistent.
     State(String),
@@ -147,6 +155,8 @@ pub struct Paths {
     pub state_dir: PathBuf,
     /// Append-only audit log.
     pub log_path: PathBuf,
+    /// Systemd unit directory holding stable links and wants links.
+    pub systemd_dir: PathBuf,
 }
 
 impl Default for Paths {
@@ -155,6 +165,7 @@ impl Default for Paths {
             root: PathBuf::from(DEFAULT_ROOT),
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             log_path: PathBuf::from(DEFAULT_LOG_PATH),
+            systemd_dir: PathBuf::from(DEFAULT_SYSTEMD_DIR),
         }
     }
 }
@@ -166,6 +177,7 @@ impl Paths {
             root: root.into(),
             state_dir: state_dir.into(),
             log_path: PathBuf::from(DEFAULT_LOG_PATH),
+            systemd_dir: PathBuf::from(DEFAULT_SYSTEMD_DIR),
         }
     }
 
@@ -173,6 +185,22 @@ impl Paths {
     pub fn with_log_path(mut self, log_path: impl Into<PathBuf>) -> Self {
         self.log_path = log_path.into();
         self
+    }
+
+    /// Override the systemd unit directory (tests and dev use only).
+    pub fn with_systemd_dir(mut self, systemd_dir: impl Into<PathBuf>) -> Self {
+        self.systemd_dir = systemd_dir.into();
+        self
+    }
+
+    /// Directory holding stable systemd unit symlinks.
+    pub fn systemd_dir(&self) -> PathBuf {
+        self.systemd_dir.clone()
+    }
+
+    /// Directory holding enablement symlinks.
+    pub fn wants_dir(&self) -> PathBuf {
+        self.systemd_dir.join(systemd::WANTS_DIR)
     }
 
     /// Directory holding one subdirectory per installed version.
@@ -289,6 +317,11 @@ mod tests {
         assert_eq!(
             paths.release_dir("0.2.1"),
             PathBuf::from("/opt/photo-frame/releases/0.2.1")
+        );
+        assert_eq!(paths.systemd_dir(), PathBuf::from("/etc/systemd/system"));
+        assert_eq!(
+            paths.wants_dir(),
+            PathBuf::from("/etc/systemd/system/multi-user.target.wants")
         );
     }
 }

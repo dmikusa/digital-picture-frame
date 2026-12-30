@@ -114,10 +114,14 @@ Fetch the latest version of the [Photo Frame software](https://github.com/dmikus
 
 ```bash
 sudo apt update
-sudo apt install ./photo-frame_0.3.0-031a6b5_arm64.deb
+sudo apt install \
+  ./photo-frame_0.3.0-031a6b5_arm64.deb \
+  ./photo-frame-release-0.3.0-031a6b5-arm64.deb
 ```
 
 This installs imagemagick which the tool uses for some photo conversion tasks, libraries the C code uses to interact with the display, and the Photo Frame software itself. The Photo Frame software is broken into two parts: the manager (Rust) and the display service (C).
+
+The base `photo-frame-manager` package installs shared files, configuration, the `photo-frame` user, and the directories under `/opt/photo-frame` and `/var/lib/photo-frame`. The versioned `photo-frame-release-<version>` package installs the binaries and systemd unit files under `/opt/photo-frame/releases/<version>/`. On a fresh install, the release package's postinst adopts it as the initial active release by creating the `current` symlink, unit links, and starting the app services.
 
 ### Load Some Photos!
 
@@ -143,12 +147,11 @@ The `photo-frame-update-guard` service is a no-op unless an update was activated
 
 ### Updates
 
-The `.deb` you originally installed is just the initial install path. It seeds `releases/<package-version>-seed` at sequence 0. After that, application updates use signed release bundles and the `photo-frame-update` tool, rather than `dpkg`. The tool verifies the signature and checksums, unpacks into
-`/opt/photo-frame/releases/<version>`, flips the `current` symlink, and rolls back if the new version fails its 30-second health check. A later `.deb` upgrade stages its own release but does not move an update-managed `current` backwards.
+Application updates use signed `photo-frame-release-<version>` Debian packages and the `photo-frame-update` tool. Each release package has a unique package name and installs only into `/opt/photo-frame/releases/<version>/`, so old release packages stay installed for instant rollback. The tool verifies the `.deb.sha256` sidecar and its Ed25519 signature before installing the package, reconciles the stable systemd unit symlinks, flips the `current` symlink, and rolls back if the new version fails its 30-second health check. Old release packages are purged by `gc` after a successful install.
 
 The `photo-frame-update-guard.service` service runs after the app services on every boot and confirms or reverts a release that was activated but never confirmed. OS packages, the kernel, and firmware are handled separately with `apt`. You may do these at your convenience.
 
-See [updates.md](updates.md) for the bundle format, commands, signing keys, the manual signing workflow, and the OS update policy. `config.toml` and `display.env` are never touched by an update.
+See [updates.md](updates.md) for the release package format, commands, signing keys, the manual signing workflow, and the OS update policy. `config.toml` and `display.env` are never touched by an update. A frame on the older `.tar.gz` bundle layout should be cleaned and reinstalled with the base and release packages.
 
 ### Configuration
 

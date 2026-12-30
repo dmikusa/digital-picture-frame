@@ -32,14 +32,16 @@ access. The device also has no hardware secure boot, no A/B boot slots, and no
 `tryboot`/EEPROM fallback, so any update design must supply its own
 authenticity, rollback, and recovery.
 
-The approach that was adopted is **Option A: app-only signed release bundles**.
+The approach that was adopted is **Option A: app-only signed release packages**.
 The planning recommendation had been Option C, which is A now with the door left
 open for B later; the owner chose app-only, so B is not built. Option A:
 
-- updates the two application binaries plus the updater — not the OS or kernel;
-- installs from a signed bundle verified against public keys **baked into
-  `photo-frame-update`** before anything privileged happens;
-- uses versioned install directories plus an atomic `current` symlink flip;
+- updates the two application binaries, the updater, and the systemd unit files
+  — not the OS or kernel;
+- installs from a signed unique release `.deb` verified against public keys
+  **baked into `photo-frame-update`** before anything privileged happens;
+- uses versioned install directories plus an atomic `current` symlink flip, with
+  stable systemd unit symlinks pointing through `current`;
 - health-checks the new version and **automatically reverts** on failure, with a
   userspace boot guard that covers power loss and a new version that will not
   start;
@@ -112,14 +114,14 @@ versioning):
 
 | Control | Derives from |
 |---------|--------------|
-| Bundle extraction rejects traversal, symlinks, hardlinks, devices, and absolute paths. | M2, S6 |
+| Package metadata is validated (`Package`, `Version`, `Architecture`, sequence, minimum version) and the release layout covers only the four expected binaries/units. | M2, S6 |
 | Config schema versioning (`config_version`) with forward migration. | M7 |
 | Health check covering both services, sockets, and index availability. | M4, S7 |
 | Failures visible on the panel and in the audit log. | M4, S4 |
 
 ---
 
-## 3. Option A — App-only signed release bundles (adopted)
+## 3. Option A — App-only signed release packages (adopted)
 
 ### 3.1 What is updated
 
@@ -128,66 +130,54 @@ versioning):
 | `photo-frame-manager` (Rust) | OS packages, libc, OpenSSL |
 | `photo-frame-display` (C) | Kernel, firmware, boot files |
 | `photo-frame-update` helper | ImageMagick and other runtime deps |
-| | Partition layout |
-| | systemd units (installed once by the `.deb`) |
+| systemd units (shipped in each release) | Partition layout |
 | | docs, `display.env`, `config.toml` |
 
 This is deliberately narrow. It fixes application bugs and ships features. It
 cannot fix a kernel CVE, an ImageMagick CVE, or an OpenSSL CVE; those follow the
 apt and manual kernel policy in `docs/updates.md`.
 
-### 3.2 Signed bundle format
+### 3.2 Signed release package format
 
 Three files per release. Keep it simple and auditable.
 
 ```
-photo-frame-0.2.0-arm64.tar.gz
-photo-frame-0.2.0-arm64.tar.gz.sha256
-photo-frame-0.2.0-arm64.tar.gz.sha256.sig
+photo-frame-release-0.2.0-arm64.deb
+photo-frame-release-0.2.0-arm64.deb.sha256
+photo-frame-release-0.2.0-arm64.deb.sha256.sig
 ```
 
-The name is `photo-frame-<version>-<arch>.tar.gz`. The sequence is in the
-manifest, not the filename. The tar contains a manifest at the root and a `bin/`
-directory:
+The base `photo-frame-manager` package owns shared non-versioned files (user,
+directories, `config.toml`, `display.env`, and the `/usr/bin/photo-frame-update`
+wrapper). Each release is a separate package with a unique package name
+`photo-frame-release-<sanitized-version>`, so installing it never upgrades or
+removes the previous release package. It installs only:
 
 ```
-manifest.json
-bin/photo-frame-manager
-bin/photo-frame-display
-bin/photo-frame-update
+/opt/photo-frame/releases/<version>/bin/photo-frame-manager
+/opt/photo-frame/releases/<version>/bin/photo-frame-display
+/opt/photo-frame/releases/<version>/bin/photo-frame-update
+/opt/photo-frame/releases/<version>/systemd/photo-frame-*.service
 ```
 
-`manifest.json`:
-
-```json
-{
-  "format": 1,
-  "version": "0.2.0",
-  "sequence": 7,
-  "arch": "arm64",
-  "min_version": "0.1.0",
-  "files": [
-    {"path": "bin/photo-frame-manager", "sha256": "…"},
-    {"path": "bin/photo-frame-display", "sha256": "…"},
-    {"path": "bin/photo-frame-update", "sha256": "…"}
-  ]
-}
-```
+Debian control metadata carries the policy fields:
 
 | Field | Purpose |
 |-------|---------|
-| `format` | Refuse formats the updater does not understand. Only `1` is accepted. |
-| `version` | Release directory name; must be a safe single path component. |
-| `sequence` | Monotonic integer; the anti-rollback floor (M6, S3). |
-| `arch` | Refuse bundles for another CPU; only `arm64` and `aarch64` are accepted. |
-| `min_version` | Optional. Refuse if the active `current` is older than the bundle supports. |
-| `files[]` | Path and SHA-256 for every installed file (M2). |
+| `Package` | `photo-frame-release-<sanitized-version>`; matches `Version`. |
+| `Version` | Release directory name; must be a safe single path component. |
+| `Architecture` | Canonical Debian architecture (`arm64` or `amd64`); must match the host. |
+| `X-Photo-Frame-Sequence` | Required monotonic integer; the anti-rollback floor (M6, S3). |
+| `X-Photo-Frame-Min-Version` | Optional. Refuse if the active `current` is older. |
 
-There is no `product`, `size`, or `mode` field. The extractor sets `0755` for
-files under `bin/` and `0644` for everything else.
+The generated `postinst` is inert once `/opt/photo-frame/current` exists. On a
+fresh install it runs the updater inside the new release with the internal
+`adopt <version> <sequence>` command, which creates `current`, reconciles unit
+links, reloads systemd, and starts services. Normal updates never activate
+services from a maintainer script.
 
-The `.sha256` file is `sha256sum` output. The `.sha256.sig` file is a standard
-armored OpenSSH signature over the exact bytes of the checksum file:
+The `.deb.sha256` file is `sha256sum` output. The `.deb.sha256.sig` file is a
+standard armored OpenSSH signature over the exact bytes of the checksum file:
 
 ```text
 -----BEGIN SSH SIGNATURE-----
@@ -196,14 +186,10 @@ U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg...
 ```
 
 **Why the signature covers the checksum file** rather than a field inside the
-manifest: the device can verify one small file before it parses any untrusted
-JSON, the manifest stays a plain description of contents, and the tarball is
-bound through its digest. Both sidecars are required; the updater refuses a
-bundle without them.
-
-Extraction has hard caps (100 MiB bundle, 512 MiB extracted, 10,000 entries) and
-an allowlist: regular files and directories only, with no absolute paths, `..`,
-links, or device nodes.
+package: the device verifies one small file before it asks `dpkg-deb` about the
+package, and the `.deb` is bound through its digest. Both sidecars are required;
+the updater refuses a package without them. The package is capped at 100 MiB,
+the signature at 64 KiB, and the checksum sidecar at 8 KiB.
 
 ### 3.3 Signing
 
@@ -213,7 +199,7 @@ Bitwarden or with `ssh-keygen -t ed25519`; the repository's
 
 ```bash
 UPDATE_SIGNING_KEY="$(cat update-signing-2026-10)" \
-  scripts/sign-checksum.sh dist/update/photo-frame-0.2.0-arm64.tar.gz.sha256
+  scripts/sign-checksum.sh dist/release/photo-frame-release-0.2.0-arm64.deb.sha256
 ```
 
 There is no CA, no certificate chain, no expiry, and no network check, so the
@@ -231,23 +217,24 @@ the commands.
 The updater runs as root (it must replace binaries and flip the symlink) but
 performs all of this **before** touching the live install:
 
-1. Verify the SSH signature over the `.sha256` bytes against a pinned public key.
-   **Fail closed** on an empty compiled key list, an untrusted signing key, or
-   an invalid signature (M1, M5).
-2. Copy (local) or download (HTTPS) the bundle into
+1. Verify the SSH signature over the `.deb.sha256` bytes against a pinned public
+   key. **Fail closed** on an empty compiled key list, an untrusted signing key,
+   or an invalid signature (M1, M5).
+2. Copy (local) or download (HTTPS) the `.deb` into
    `/opt/photo-frame/.staging` (0700) and hash that copy. An interrupted copy is
    never a candidate.
-3. Check the copied bundle's SHA-256 against the checksum file, and against
+3. Check the copied package's SHA-256 against the checksum file, and against
    `--sha256` when it was supplied. `--sha256` is required for URL installs.
-4. Extract into a fresh directory under `.staging` and parse `manifest.json`.
-   Check `format`, `version`, `arch`, and `min_version` (M3).
+4. Inspect control metadata with `dpkg-deb -f` and check the package name
+   prefix/version match, canonical architecture, `X-Photo-Frame-Sequence`, and
+   `X-Photo-Frame-Min-Version` (M3).
 5. Compare `sequence` with the stored floor; refuse anything lower. Refuse if
-   the target release directory is referenced by current, previous, `last_good`,
-   or pending state; an unreferenced leftover from a failed install is removed
-   so a retry can proceed. There is no `--force` (M6).
-6. Verify each `files[]` entry's SHA-256 against the extracted payload (M2).
-7. Only now rename the staged tree into `releases/<version>` and proceed
-   (Section 3.5).
+   the target release directory or package name is referenced by current,
+   previous, `last_good`, or pending state; an unreferenced leftover from a
+   failed attempt is purged/removed so a retry can proceed. There is no
+   `--force` (M6).
+6. Only now install the `.deb` with `apt-get install -y <abs-path>` (falling back
+   to `dpkg -i`), verify the release layout, and proceed (Section 3.5).
 
 ### 3.5 Versioned installs and the flip
 
@@ -255,43 +242,53 @@ performs all of this **before** touching the live install:
 /opt/photo-frame/
   releases/
     0.1.0/                 # previous, kept for rollback
-      manifest.json
       bin/photo-frame-manager
       bin/photo-frame-display
       bin/photo-frame-update
+      systemd/photo-frame-*.service
     0.2.0/                 # current
   current -> releases/0.2.0
   .staging/                # root-only, never active
+/etc/systemd/system/
+  photo-frame-*.service -> /opt/photo-frame/current/systemd/photo-frame-*.service
+  multi-user.target.wants/photo-frame-*.service -> /etc/systemd/system/photo-frame-*.service
 /var/lib/photo-frame/update/
   state.json               # current, previous, last_good, pending, sequence (0600)
   update.log               # persistent audit log, root-owned, 0600
 ```
 
-The systemd units are installed once by the `.deb` and point at the stable path
-`/opt/photo-frame/current/bin/...`. A release only contains the three binaries,
-so an update just flips the symlink and no unit changes are involved. If a unit
-ever has to change, that is a manual `.deb` upgrade, not a bundle.
+Systemd units ship inside each release. Stable links in `/etc/systemd/system/`
+point through `current`, so flipping the symlink switches binaries and units
+together. The updater reconciles stable and enablement links after every
+activation/rollback (removing stale `photo-frame-*.service` links for units no
+longer present), runs `systemctl daemon-reload`, and restarts
+`photo-frame-display.service`, `photo-frame-manager.service`, and
+`photo-frame-hdmi-shutdown.service` (never the boot guard).
 
-The `.deb` also seeds `releases/<package-version>` from its packaged binaries at
-sequence 0, so a fresh device has a release to run before the first bundle.
+The base `photo-frame-manager` package owns shared files and directories. On a
+fresh install, each release package's postinst calls `photo-frame-update adopt
+<version> <sequence>` to create the initial `current` link and start services;
+later package postinst runs are inert.
 
-Retention keeps the current release, the previous release, and the four most
-recently modified releases; `gc` removes anything else after a successful
-install.
+Retention keeps `current`, `previous`, `last_good`, pending releases, and the
+four most recently modified releases; `gc` purges old `photo-frame-release-*`
+packages and removes their release directories after a successful install.
 
 Install sequence (all on ext4, all atomic via `rename()`):
 
-1. Verify and extract under `.staging` (Section 3.4).
-2. `rename()` the staged tree to `releases/<version>` and flush the directory.
+1. Verify the sidecar/signature and metadata under `.staging` (Section 3.4).
+2. Install the new uniquely named `.deb` with apt/dpkg; verify its layout.
 3. Write `state.json` with the pending marker (`from`, `to`, `sequence`,
    `key_id`, `source`, `started_at`) via a temp file, `rename`, and `fsync`.
 4. Create a temporary symlink, then `rename()` it over `current`.
-5. `systemctl restart photo-frame-display.service photo-frame-manager.service`.
-6. Health check (Section 3.6).
-7. On success: set `current`, `previous`, `last_good`, and the sequence floor;
+5. Reconcile systemd unit/enablement links and run `systemctl daemon-reload`.
+6. Restart the display, manager, and HDMI-shutdown units.
+7. Health check (Section 3.6).
+8. On success: set `current`, `previous`, `last_good`, and the sequence floor;
    clear `pending`; append to `update.log`; run `gc`.
-8. On failure: revert `current` to the previous release if it exists and
-   restart; otherwise remove `current`. Clear `pending`, remove the failed
+9. On failure: revert `current` to the previous release if it exists, reconcile
+   links, reload systemd, and restart; otherwise remove `current` and clear
+   managed unit links. Clear `pending`, purge the failed package, remove its
    release directory, record the failure, and return an error.
 
 ### 3.6 Health check
@@ -300,7 +297,7 @@ Run for up to 30 seconds after restart, probing every 500 ms:
 
 | Check | Pass condition |
 |-------|----------------|
-| Services | `systemctl is-active --quiet` succeeds for `photo-frame-display.service` and `photo-frame-manager.service` |
+| Services | `systemctl is-active --quiet` succeeds for `photo-frame-display.service` and `photo-frame-manager.service` (the HDMI watcher may exit when disabled) |
 | Display socket | `/run/photo-frame/photo-frame.sock` exists and is a socket |
 | Control socket | `/run/photo-frame/control.sock` exists and is a socket |
 
@@ -320,8 +317,9 @@ cannot start. `photo-frame-update-guard.service` is a `oneshot` unit ordered
    names `pending.to`, the release never activated: clear `pending` and record
    `cleared`.
 3. Otherwise wait `--grace-seconds 30`, run the health check, and either confirm
-   the release (update `current`, `previous`, `last_good`, sequence, clear
-   `pending`) or revert `current` to `pending.from` and restart.
+   the release (reconcile unit links, reload systemd, update `current`,
+   `previous`, `last_good`, sequence, clear `pending`) or revert `current` to
+   `pending.from`, reconcile unit links, reload systemd, and restart.
 4. If there is no usable previous release on failure, clear `pending` and record
    `failed`.
 
@@ -333,7 +331,8 @@ partition, which Option A does not touch.
 
 ### 3.8 Offline install
 
-1. The owner copies the tarball and both sidecars to a FAT-formatted USB stick.
+1. The owner copies the release `.deb` and both sidecars to a FAT-formatted USB
+   stick.
 2. Inserting the stick is detected by the existing `/media` watcher, which mounts
    it as usual. Photo import runs; the update files are ignored by the importer
    because they are not images.
@@ -341,21 +340,23 @@ partition, which Option A does not touch.
 
    ```bash
    sudo photo-frame-update install \
-     /media/usb0/photo-frame-0.2.0-arm64.tar.gz
+     /media/usb0/photo-frame-release-0.2.0-arm64.deb
    ```
 
-   The sidecars must be in the same directory. A bundle without them is refused.
+   The sidecars must be in the same directory. A package without them is
+   refused.
 4. The updater prints the result and writes the audit log.
 
 There is no auto-apply marker directory in the adopted design. The `/media`
-watcher does not treat a mounted bundle as an instruction to install, so a
+watcher does not treat a mounted release package as an instruction to install, so a
 planted USB stick cannot update the device without a command being run. That
 satisfies S1 and T-S1 with less code than a marker/`apply` handshake.
 
 ### 3.9 LAN / local and HTTPS flow
 
-- **CLI/SSH:** `photo-frame-update install <path>` for a file on the device, or
-  `photo-frame-update install <https-url> --sha256 <hex>` over the network. The
+- **CLI/SSH:** `photo-frame-update install <path>` for a release `.deb` on the
+  device, or `photo-frame-update install <https-url> --sha256 <hex>` over the
+  network. The
   download is verified identically; `--sha256` is required for URL installs and
   pins the expected digest out of band.
 - Non-HTTPS URLs are refused, and so is an HTTPS-to-HTTP redirect.
@@ -389,16 +390,17 @@ message.
 | Failure | Result |
 |---------|--------|
 | Bad/missing signature | Refuse before install; audit entry |
-| Untrusted signing key | Refuse; the bundle was signed with a key this build does not trust |
+| Untrusted signing key | Refuse; the package was signed with a key this build does not trust |
 | Rejected URL | Plain HTTP, or an HTTPS-to-HTTP redirect, refusing before download |
-| Hash mismatch / truncated bundle | Refuse; the staged copy is discarded |
+| Hash mismatch / truncated package | Refuse; the staged copy is discarded |
 | Wrong arch | Refuse with a specific message |
 | Sequence lower than the floor | Refuse. An equal sequence is allowed only for a new version directory; there is no `--force`. |
-| Referenced release directory already exists | Refuse; an unreferenced directory from a failed attempt is replaced so retries work |
+| Referenced release directory or package already exists | Refuse; an unreferenced leftover from a failed attempt is purged/removed so retries work |
 | Disk full | Fail with an I/O error; the staged copy is cleaned up and the live install is untouched |
-| Power loss mid-copy/extract | Nothing installed; staging is incomplete and ignored |
+| Package install fails | Purge any partial package, remove its directory, leave `current` untouched |
+| Power loss mid-copy/install | Nothing activated; staging is incomplete and ignored |
 | Power loss mid-flip | Atomic symlink rename leaves old or new; the guard confirms or reverts |
-| New version fails health check | Automatic revert to previous (or removal of `current` when no fallback exists), and failed release directory removed |
+| New version fails health check | Automatic revert to previous (or removal of `current`/unit links when no fallback exists), failed package purged and release directory removed |
 | New version cannot start at all | The guard runs after the app units, detects the failed health check, and reverts |
 | Revert target missing | The guard clears `pending` and reports failure; `gc` keeps `previous` |
 | Corrupt rootfs/boot partition | Out of scope for A; recover by reflashing |
@@ -409,8 +411,8 @@ message.
 |--|--|
 | **Pros** | Simple, auditable, no partition changes, fast, offline-capable, preserves state by construction, low risk, no bootloader work. |
 | **Cons** | Does not update OS, kernel, firmware, ImageMagick, or OpenSSL. Userspace boot guard is weaker than a hardware/ bootloader fallback. |
-| **Effort** | Medium (updater, bundle format, boot guard, UX, CI signing, tests). |
-| **Risk** | Low. The blast radius is two user services and a symlink; the photos partition and config are untouched. |
+| **Effort** | Medium (updater, release package format, boot guard, UX, CI signing, tests). |
+| **Risk** | Low. The blast radius is two user services, their unit links, and a symlink; the photos partition and config are untouched. |
 
 ---
 
@@ -609,7 +611,7 @@ Not scheduled. If the decision is ever revisited, this is the shape of the work:
 
 | Transport | Works offline | Required | Privacy impact |
 |-----------|---------------|----------|----------------|
-| Local file (mounted USB, `scp`, local disk) | Yes | Tarball plus `.sha256` and `.sha256.sig` in the same directory; a shell to run `install` | None. No network. |
+| Local file (mounted USB, `scp`, local disk) | Yes | Release `.deb` plus `.deb.sha256` and `.deb.sha256.sig` in the same directory; a shell to run `install` | None. No network. |
 | HTTPS URL | No | Release URL, `--sha256` digest, signature sidecars fetched from the same URL | GitHub sees the device IP and download timing; no device ID in the request. |
 | Plain HTTP | No | Not supported. Refused. | n/a |
 | SD reflash | Yes | A computer + card reader | N/A. **Fallback only**; loses state. Not an update path. |
@@ -621,7 +623,7 @@ Not scheduled. If the decision is ever revisited, this is the shape of the work:
 ### 7.1 Format
 
 **Ed25519 with a standard OpenSSH signature.** The signature is made with
-`ssh-keygen -Y sign -n photo-frame-update` over the exact bytes of the `.sha256`
+`ssh-keygen -Y sign -n photo-frame-update` over the exact bytes of the `.deb.sha256`
 sidecar. The SSHSIG includes the signing public key; the updater matches it
 against the pinned keys and derives the key ID from the trusted key entry.
 
@@ -642,8 +644,8 @@ One signing key, used by one manual workflow.
 The signing workflow is manual: `workflow_dispatch` with a release-tag input,
 the `release-signing` environment, and `contents: write` only in that job. There
 is no automatic sign→publish chain. `.github/workflows/build.yml` builds the
-`.deb` packages and the arm64 update bundle, then creates or updates the draft
-release. Signing the checksums and publishing the draft stay manual. See
+base `.deb` packages and the arm64 release `.deb`, then creates or updates the
+draft release. Signing the checksums and publishing the draft stay manual. See
 `docs/updates.md` for the release steps and the environment setup.
 
 CI signing means **CI is the build-integrity trust anchor**. The signature proves
@@ -667,7 +669,7 @@ self-hosted runner the build cannot reach.
 - The `.pub` files are public. No public-key file is installed by apt, no keyring
   is read at runtime, and nothing under `/etc/photo-frame` participates in
   verification.
-- `photo-frame-update` ships inside the release bundle, so the trusted key set
+- `photo-frame-update` ships inside each release package, so the trusted key set
   travels with the app. Adding or removing a key requires rebuilding the tool.
 - The `.sha256.sig` SSHSIG contains the signing public key; the updater matches
   it against the pinned keys and refuses unknown keys.
@@ -716,12 +718,12 @@ Use a second trusted key or reflash.
 ### 7.6 Anti-rollback floor and its limits
 
 - Store a monotonic `sequence` in `/var/lib/photo-frame/update/state.json`
-  (root-owned, 0600). Refuse bundles with a sequence lower than the floor. An
+  (root-owned, 0600). Refuse packages with a sequence lower than the floor. An
   equal sequence is accepted only for a new release directory; there is no
   force override.
 - **Limits (documented, per T-E6/T-D3 and assumption A-4):** the floor lives on
   the same SD card. An attacker with physical access can edit it and reinstall
-  an older validly signed bundle. A full reflash resets it. The floor therefore
+  an older validly signed release package. A full reflash resets it. The floor therefore
   stops network/MITM downgrades and accidental downgrades, **not** physical
   attacks.
 - Do **not** use timestamps for the floor: the device clock is not a trust
@@ -737,9 +739,12 @@ See Section 3.5 for the install sequence. The rollback-relevant mechanics:
 
 1. The `pending` object in `state.json` records `from`, `to`, `sequence`,
    `key_id`, `source`, and `started_at`; written atomically before the flip.
-2. `current` is flipped with a single `rename()` of a symlink — atomic on ext4.
-3. Success clears `pending`; failure flips back immediately, or removes `current`
-   when no previous release is usable.
+2. `current` is flipped with a single `rename()` of a symlink — atomic on ext4;
+   stable systemd unit symlinks point through `current`, so binaries and units
+   switch together.
+3. Success clears `pending`; failure flips back immediately (reconciling unit
+   links, reloading systemd, restarting), or removes `current` and managed unit
+   links when no previous release is usable.
 4. `photo-frame-update-guard.service` runs **after** the app units on every boot.
    It uses the symlink and `state.current` to decide whether the pending release
    activated, then either confirms it or reverts to `pending.from`.
@@ -797,12 +802,12 @@ Migration functions must be idempotent and covered by tests.
 
 | Method | How | Approval |
 |--------|-----|----------|
-| CLI/SSH | `photo-frame-update install <path\|url> [--sha256 <hex>]` | Owner runs it |
+| CLI/SSH | `photo-frame-update install <release.deb\|url> [--sha256 <hex>]` | Owner runs it |
 | Local file | Same command with a path on a mounted drive | Owner runs it |
 | Remote shell | Same command over the VPN | Owner runs it, after VPN and SSH auth |
 
 There is no panel-driven approval prompt, no config-mode upload page, and no
-background check. A valid bundle sitting on a mounted drive is not an
+background check. A valid release package sitting on a mounted drive is not an
 instruction to install it.
 
 ### 10.2 Command output
@@ -829,7 +834,7 @@ error: signature key id '2027-04' is not trusted by this build
 (not tmpfs). One line per operation:
 
 ```
-2026-10-26T18:12:03Z action=install from=0.1.0 to=0.2.0 version=0.2.0 sequence=7 key_id=2026-10 source=https://example/bundle.tar.gz result=success
+2026-10-26T18:12:03Z action=install from=0.1.0 to=0.2.0 version=0.2.0 sequence=7 key_id=2026-10 source=https://example/photo-frame-release-0.2.0-arm64.deb result=success
 ```
 
 Failures add `detail=...`. URL queries and fragments are stripped. This is
@@ -898,8 +903,8 @@ T-E1, T-E4, T-D5, T-D6).
 
 | Task | Output |
 |------|--------|
-| P1.1 Bundle format + manifest + packaging | `photo-frame-<version>-<arch>.tar.gz` + `.sha256` + `.sha256.sig` |
-| P1.2 `photo-frame-update` binary: verify, extract, flip, health check, revert, gc | Root updater |
+| P1.1 Release package format + control metadata + packaging | `photo-frame-release-<version>-<arch>.deb` + `.deb.sha256` + `.deb.sha256.sig` |
+| P1.2 `photo-frame-update` binary: verify, inspect, install, flip, reconcile units, health check, revert, gc | Root updater |
 | P1.3 `photo-frame-update-guard.service` | Userspace rollback after the app units |
 | P1.4 Health check on both units and both sockets | Health signal |
 | P1.5 Local-path install (mounted drive or `scp`) | Offline install |
@@ -938,7 +943,7 @@ Not scheduled. Kept here only so the analysis is not lost.
    produced with `ssh-keygen -Y sign`. Not minisign, not GPG.
 3. **Hardware token or offline machine?** Neither. The key lives in a protected
    GitHub environment; a KMS/HSM is a possible later step.
-4. **Where do releases live?** GitHub Releases, with the tarball and both
+4. **Where do releases live?** GitHub Releases, with the release `.deb` and both
    sidecars attached.
 5. **Online check?** No. There is no check timer and no endpoint.
 6. **Approval UX:** a shell command, locally or over the VPN. No `apply` marker
@@ -953,7 +958,7 @@ Not scheduled. Kept here only so the analysis is not lost.
 
 ## 14. Comparison table
 
-| Criterion | Option A (app bundles, adopted) | Option B (OS A/B) | Option C (hybrid) |
+| Criterion | Option A (app release packages, adopted) | Option B (OS A/B) | Option C (hybrid) |
 |-----------|------------------------|-------------------|-------------------------------|
 | Security | Strong for app code; no OS CVE coverage | Strongest; enables dm-verity and signed kernel | Strong now, extensible later |
 | Complexity | Low–Medium | High (bootloader, partitions, RAUC) | Medium now, High later if Phase 2 |
@@ -972,30 +977,37 @@ Not scheduled. Kept here only so the analysis is not lost.
 
 ### 15.1 Decisions
 
-- **App-only signed release bundles on DietPi.** The OS image is managed by
+- **App-only signed release packages on DietPi.** The OS image is managed by
   apt, not by the updater.
 - **No A/B partitioning, no RAUC, no SWUpdate, no `dietpi-backup`.** Rollback is
   a symlink flip plus a userspace boot guard, which is sufficient because the
   kernel never changes during an app update.
 - **`photo-frame-update` CLI** with versioned releases under
-  `/opt/photo-frame/releases/<version>`, a `current` symlink, retention of the
-  current, previous, and four most recent releases, a health check, automatic
-  rollback, a boot guard, and an audit log.
-- **Bundle format:** `photo-frame-<version>-<arch>.tar.gz` with `manifest.json`
-  (`format`, `version`, `sequence`, `arch`, `min_version`, `files[]`) and the
-  three binaries, plus `.sha256` and `.sha256.sig` sidecars. The signature is a
-  standard OpenSSH Ed25519 signature over the checksum bytes. No certificate, no
-  expiry, no CA, no network.
+  `/opt/photo-frame/releases/<version>`, a `current` symlink, stable systemd unit
+  symlinks through `current`, retention of current/previous/last_good and the
+  four most recent releases, a health check, automatic rollback, a boot guard,
+  an audit log, and GC that purges old release packages.
+- **Release packages:** uniquely named
+  `photo-frame-release-<sanitized-version>` `.deb` packages installing only under
+  `/opt/photo-frame/releases/<version>/`, with `Package`, `Version`,
+  `Architecture`, `X-Photo-Frame-Sequence`, optional
+  `X-Photo-Frame-Min-Version`, and `.deb.sha256` + `.deb.sha256.sig` sidecars.
+  The signature is a standard OpenSSH Ed25519 signature over the checksum bytes.
+  No certificate, no expiry, no CA, no network.
+- **Base package:** `photo-frame-manager` owns shared user/group, directories,
+  `config.toml`, `display.env`, and the `/usr/bin/photo-frame-update` wrapper; it
+  does not own release binaries or systemd units. A release package postinst
+  adopts the initial release only when no `current` exists.
 - **Public keys are compiled into `photo-frame-update`** from
   `packaging/update-keys/*.pub`. The directory starts empty and refuses every
   install until a key is added and the tool is rebuilt. No key file is installed
   by apt and nothing in `/etc` participates in verification. The tool ships
-  inside the release bundle.
+  inside each release package.
 - **Transports:** a local path (sidecars required in the same directory, optional
   `--sha256`) and an HTTPS URL (required `--sha256`; plain HTTP and HTTPS-to-HTTP
   redirects refused).
-- **CI build and signing:** `.github/workflows/build.yml` builds the `.deb`
-  packages and the arm64 update bundle, then creates or updates the draft
+- **CI build and signing:** `.github/workflows/build.yml` builds the base `.deb`
+  packages and the arm64 release `.deb`, then creates or updates the draft
   release. `.github/workflows/sign.yml` is manual (`workflow_dispatch` with a
   release tag), runs in the `release-signing` environment, signs every
   `*.sha256` asset with `scripts/sign-checksum.sh`, and uploads the
@@ -1031,7 +1043,7 @@ Not scheduled. Kept here only so the analysis is not lost.
 - Key-only authentication, no root login, a dedicated `admin` user, and `sudo`
   scoped to `photo-frame-update`.
 - Config mode's admin server stays LAN-only and is not exposed over the VPN.
-- Remote update workflow: copy the bundle over `scp`, run
+- Remote update workflow: copy the release `.deb` and sidecars over `scp`, run
   `photo-frame-update install` locally, check `status` and the audit log.
 
 See `docs/updates.md` for the commands, key ceremony, CI workflow, rotation

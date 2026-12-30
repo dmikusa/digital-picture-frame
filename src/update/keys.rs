@@ -29,7 +29,7 @@
 //!
 //! The directory starts empty. With no trusted keys every install is refused
 //! (fail closed). The owner must add a public key file before building a
-//! release bundle.
+//! release package.
 
 /// A pinned update-signing public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

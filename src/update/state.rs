@@ -57,12 +57,12 @@ pub struct Pending {
     pub from: Option<String>,
     /// Release being activated.
     pub to: String,
-    /// Sequence carried by the pending bundle.
+    /// Sequence carried by the pending release package.
     pub sequence: u64,
-    /// Trusted key ID that signed the bundle.
+    /// Trusted key ID that signed the package.
     #[serde(default)]
     pub key_id: String,
-    /// Local path or URL the bundle came from.
+    /// Local path or URL the package came from.
     #[serde(default)]
     pub source: String,
     /// RFC 3339 timestamp of when activation began.
@@ -228,7 +228,7 @@ mod tests {
             to: to.to_string(),
             sequence: 7,
             key_id: "test-2026".to_string(),
-            source: "/tmp/bundle.tar.gz".to_string(),
+            source: "/tmp/photo-frame-release.deb".to_string(),
             started_at: "2026-10-26T00:00:00Z".to_string(),
         }
     }

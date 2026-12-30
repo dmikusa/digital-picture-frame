@@ -25,7 +25,7 @@
 #   make c                 - build only the C display app
 #   make rust              - build only the Rust manager (native)
 #   make deb               - build Debian package (requires cargo-deb)
-#   make update-bundle     - build an unsigned app-update bundle (VERSION= SEQUENCE=)
+#   make release-deb       - build an unsigned versioned release .deb (VERSION= SEQUENCE=)
 #   make test              - run all tests (Rust + C in container)
 #   make test-rust         - run Rust tests only
 #   make test-c            - run C build + lint in container (Podman/Docker)
@@ -54,13 +54,14 @@ endif
 CONTAINER := $(shell which podman 2>/dev/null || which docker 2>/dev/null)
 CONTAINER_IMAGE := photo-frame-c-build
 
-# Signed app-update bundles: make update-bundle VERSION=0.2.0 SEQUENCE=7
+# Signed release packages: make release-deb VERSION=0.2.0 SEQUENCE=2000
 VERSION ?=
 SEQUENCE ?=
+MIN_VERSION ?=
 ARCH ?= arm64
-UPDATE_OUT ?= dist/update
+RELEASE_OUT ?= dist/release
 
-.PHONY: all c rust deb update-bundle test test-rust test-c build-c-container clean install run-display run-manager dev-ui setup-debian setup-cargo font
+.PHONY: all c rust deb release-deb test test-rust test-c build-c-container clean install run-display run-manager dev-ui setup-debian setup-cargo font
 
 all: font c rust
 
@@ -86,13 +87,13 @@ rust: font
 deb: font c
 	cargo deb
 
-# Unsigned release bundle plus its sha256sum-format sidecar. Signing is a
-# separate step: scripts/sign-checksum.sh or the release-signing workflow
+# Unsigned versioned release .deb plus its sha256sum-format sidecar. Signing is
+# a separate step: scripts/sign-checksum.sh or the release-signing workflow
 # (see docs/updates.md).
-update-bundle: rust c
-	@test -n "$(VERSION)" || { echo "ERROR: VERSION is required, e.g. make update-bundle VERSION=0.2.0 SEQUENCE=7" >&2; exit 1; }
-	@test -n "$(SEQUENCE)" || { echo "ERROR: SEQUENCE is required, e.g. make update-bundle VERSION=0.2.0 SEQUENCE=7" >&2; exit 1; }
-	scripts/build-update-bundle.sh --version "$(VERSION)" --sequence "$(SEQUENCE)" --arch "$(ARCH)" --out "$(UPDATE_OUT)"
+release-deb: rust c
+	@test -n "$(VERSION)" || { echo "ERROR: VERSION is required, e.g. make release-deb VERSION=0.2.0 SEQUENCE=2000" >&2; exit 1; }
+	@test -n "$(SEQUENCE)" || { echo "ERROR: SEQUENCE is required, e.g. make release-deb VERSION=0.2.0 SEQUENCE=2000" >&2; exit 1; }
+	scripts/build-release-deb.sh --version "$(VERSION)" --sequence "$(SEQUENCE)" --arch "$(ARCH)" --out "$(RELEASE_OUT)" $(if $(MIN_VERSION),--min-version "$(MIN_VERSION)")
 
 test: test-rust test-c
 

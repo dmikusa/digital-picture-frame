@@ -266,6 +266,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
+    // Signed by the fixture in testdata/sshsig.sig; do not change.
     const MESSAGE: &[u8] = b"deadbeef  photo-frame-0.2.1.tar.gz\n";
 
     fn test_key(id: &'static str, seed: u8) -> (SigningKey, TrustedKey) {
@@ -345,8 +346,12 @@ mod tests {
     fn test_ssh_signature_rejects_tampered_message() {
         let (signing, trusted) = test_key("test-2026", 7);
         let sig = signed_sshsig(&signing, MESSAGE, NAMESPACE, HASH_ALGORITHM);
-        let err = verify_ssh_signature(&[trusted], b"deadbeef  photo-frame-0.2.2.tar.gz\n", &sig)
-            .unwrap_err();
+        let err = verify_ssh_signature(
+            &[trusted],
+            b"deadbeef  photo-frame-release-0.2.2-arm64.deb\n",
+            &sig,
+        )
+        .unwrap_err();
         assert!(matches!(err, UpdateError::Verification(_)), "{err:?}");
     }
 

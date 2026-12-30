@@ -20,11 +20,10 @@
 //! Tests replace it with [`HealthMode::Skip`] or a forced result so install,
 //! rollback, and guard are deterministic without systemd.
 
-use crate::update::{Result, UpdateError};
+use crate::update::{Result, SystemBackend, UpdateError};
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Image socket created by the display service.
@@ -43,6 +42,8 @@ pub struct Services {
     pub display: String,
     /// Manager unit name.
     pub manager: String,
+    /// HDMI disconnect shutdown watcher unit name.
+    pub hdmi_shutdown: String,
 }
 
 impl Default for Services {
@@ -50,6 +51,7 @@ impl Default for Services {
         Self {
             display: "photo-frame-display.service".to_string(),
             manager: "photo-frame-manager.service".to_string(),
+            hdmi_shutdown: "photo-frame-hdmi-shutdown.service".to_string(),
         }
     }
 }
@@ -121,7 +123,7 @@ impl HealthCheck {
     }
 
     /// Wait for a healthy release, or fail after `timeout`.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, backend: &dyn SystemBackend) -> Result<()> {
         match self.mode {
             HealthMode::Skip | HealthMode::ForceHealthy => return Ok(()),
             HealthMode::ForceUnhealthy => {
@@ -134,7 +136,7 @@ impl HealthCheck {
 
         let started = Instant::now();
         loop {
-            match self.probe() {
+            match self.probe(backend) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     let elapsed = started.elapsed();
@@ -151,20 +153,13 @@ impl HealthCheck {
         }
     }
 
-    fn probe(&self) -> Result<()> {
+    fn probe(&self, backend: &dyn SystemBackend) -> Result<()> {
         let mut problems = Vec::new();
         for service in [&self.services.display, &self.services.manager] {
-            match Command::new("systemctl")
-                .arg("is-active")
-                .arg("--quiet")
-                .arg(service)
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => problems.push(format!("{} is not active ({})", service, status)),
-                Err(err) => {
-                    problems.push(format!("failed to run systemctl for {}: {}", service, err))
-                }
+            match backend.is_active(service) {
+                Ok(true) => {}
+                Ok(false) => problems.push(format!("{} is not active", service)),
+                Err(err) => problems.push(format!("failed to check {}: {}", service, err)),
             }
         }
         for socket in &self.sockets {
@@ -182,22 +177,16 @@ impl HealthCheck {
     }
 }
 
-/// Restart both units and wait for systemd to accept the request.
-pub fn restart_services(services: &Services) -> Result<()> {
-    let status = Command::new("systemctl")
-        .arg("restart")
-        .arg(&services.display)
-        .arg(&services.manager)
-        .status()
-        .map_err(|e| UpdateError::Health(format!("failed to run systemctl restart: {}", e)))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(UpdateError::Health(format!(
-            "systemctl restart {} {} failed ({})",
-            services.display, services.manager, status
-        )))
-    }
+/// Restart the app units and the optional HDMI shutdown watcher.
+///
+/// The update guard is deliberately left alone; it only runs on boot.
+pub fn restart_services(services: &Services, backend: &dyn SystemBackend) -> Result<()> {
+    let units = vec![
+        services.display.clone(),
+        services.manager.clone(),
+        services.hdmi_shutdown.clone(),
+    ];
+    backend.restart_units(&units)
 }
 
 #[cfg(test)]
@@ -206,14 +195,16 @@ mod tests {
 
     #[test]
     fn test_skip_mode_passes() {
-        assert!(HealthCheck::skip().check().is_ok());
+        let backend = crate::update::RealBackend;
+        assert!(HealthCheck::skip().check(&backend).is_ok());
     }
 
     #[test]
     fn test_forced_modes() {
-        assert!(HealthCheck::forced(true).check().is_ok());
+        let backend = crate::update::RealBackend;
+        assert!(HealthCheck::forced(true).check(&backend).is_ok());
         assert!(matches!(
-            HealthCheck::forced(false).check().unwrap_err(),
+            HealthCheck::forced(false).check(&backend).unwrap_err(),
             UpdateError::Health(_)
         ));
     }
@@ -223,6 +214,7 @@ mod tests {
         let services = Services::default();
         assert_eq!(services.display, "photo-frame-display.service");
         assert_eq!(services.manager, "photo-frame-manager.service");
+        assert_eq!(services.hdmi_shutdown, "photo-frame-hdmi-shutdown.service");
     }
 
     #[test]
@@ -235,6 +227,22 @@ mod tests {
     }
 
     #[test]
+    fn test_probe_only_requires_display_and_manager_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("photo-frame.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let backend = crate::update::backend::FakeBackend::new(dir.path().to_path_buf());
+        backend.set_active("photo-frame-display.service", true);
+        backend.set_active("photo-frame-manager.service", true);
+        let mut check = HealthCheck::skip();
+        check.sockets = vec![socket_path];
+        assert!(check.probe(&backend).is_ok());
+
+        backend.set_active("photo-frame-manager.service", false);
+        assert!(check.probe(&backend).is_err());
+    }
+
+    #[test]
     fn test_probe_detects_missing_socket() {
         let dir = tempfile::tempdir().unwrap();
         let mut check = HealthCheck::skip();
@@ -243,9 +251,12 @@ mod tests {
         check.services = Services {
             display: "definitely-not-a-unit".to_string(),
             manager: "definitely-not-a-unit".to_string(),
+            hdmi_shutdown: "definitely-not-a-unit".to_string(),
         };
-        // systemctl may not exist in the test environment; either way the
-        // probe must report a problem rather than pass.
-        assert!(check.probe().is_err());
+        // The fake backend has no active units; the missing socket is also a
+        // problem, so the probe must fail.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::update::backend::FakeBackend::new(dir.path().to_path_buf());
+        assert!(check.probe(&backend).is_err());
     }
 }

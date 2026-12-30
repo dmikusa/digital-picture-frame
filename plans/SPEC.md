@@ -437,6 +437,39 @@ The two socket paths are shared configuration and must match `config.toml`.
 
 ---
 
+### 1.12 Signed Release Updates
+
+- The base `photo-frame-manager` Debian package installs shared non-versioned
+  files: user/group, directories, `/etc/photo-frame/config.toml`,
+  `/etc/photo-frame/display.env`, and the `/usr/bin/photo-frame-update` wrapper
+  that execs `/opt/photo-frame/current/bin/photo-frame-update`. It does not own
+  release binaries or systemd unit files.
+- Each release is a separate Debian package named
+  `photo-frame-release-<sanitized-version>` whose control metadata carries
+  `Version`, canonical `Architecture`, `X-Photo-Frame-Sequence`, optional
+  `X-Photo-Frame-Min-Version`, and dependencies. It installs only into
+  `/opt/photo-frame/releases/<version>/{bin,systemd}/`. Unique package names keep
+  old releases installed side by side for instant rollback.
+- `photo-frame-update` verifies the package's `.deb.sha256` sidecar and
+  `.deb.sha256.sig` Ed25519 OpenSSH signature against keys compiled from
+  `packaging/update-keys/*.pub` before any privileged action, inspects control
+  metadata with `dpkg-deb -f`, rejects downgrades/wrong architectures/referenced
+  releases, and installs via `apt-get install -y <path>.deb` (or `dpkg -i`
+  fallback).
+- Activation writes a `pending` marker, atomically flips
+  `/opt/photo-frame/current`, reconciles stable systemd unit symlinks in
+  `/etc/systemd/system/` and enablement links in `multi-user.target.wants/`
+  (pointing through `current`), reloads systemd, restarts the display, manager,
+  and HDMI-shutdown units, and checks that both app services and both sockets
+  are healthy. Failure reverts to `previous`, reconciles/restarts, purges the
+  failed package, and audits the rollback. `rollback`, `guard`, `adopt`, and `gc`
+  follow the same safety model; `gc` keeps `current`, `previous`, `last_good`,
+  pending releases, and four recent releases, purging old
+  `photo-frame-release-*` packages and directories.
+- Release package `postinst` is inert when `current` exists and only calls the
+  hidden `adopt <version> <sequence>` command on a fresh install. No migration
+  from the old `.tar.gz` bundle format is provided.
+
 ## 2. Decision Points & Rationale
 
 ### 2.1 Synchronous Threads, No Async Runtime
@@ -654,7 +687,8 @@ indefinitely. The display app already tolerates disconnects.
 cursors, status), `log`, `crc32fast`, `signal-hook`, `chrono` (date folders),
 `flate2` (log compression), `libc` (flock, `kill`, errno), `rand` (passwords),
 `reqwest` blocking with `json` + `native-tls` (HTTP), `qrcode`, `image` (JPEG
-only), `fontdue` (screen text), `tiny_http_fork = 0.12.8` (admin HTTP;
+only), `fontdue` (screen text), `ed25519-dalek`/`sha2` (signed release
+verification), `tiny_http_fork = 0.12.8` (admin HTTP;
 CVE-fixed fork pinned for security), `openssl` (RS256 JWT), `base64` (JWT
 segments), `askama` (templates), `serde_urlencoded`/`form_urlencoded` (forms).
 `tempfile` is a dev-dependency.

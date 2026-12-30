@@ -46,11 +46,12 @@ such panels at their native mode directly.
 
 ## Safe shutdown
 
-The photo-frame services run as the unprivileged `photo-frame` user, so the
-Debian package installs a small root-only service,
-`photo-frame-hdmi-shutdown.service`, for orderly shutdowns. App-only update
-bundles do not install this unit or the updated manager binary's watcher mode,
-so an existing frame needs a package upgrade or reinstall once to enable it.
+The photo-frame services run as the unprivileged `photo-frame` user, so each
+release package ships a small root-only service,
+`photo-frame-hdmi-shutdown.service`, for orderly shutdowns alongside the manager
+binary. The updater links it through `/opt/photo-frame/current/systemd/`. A frame
+still on the old `.tar.gz` bundle layout needs a clean reinstall with the base and
+release packages once to enable it.
 
 The supported automatic trigger is **HDMI disconnect**: set
 `shutdown_on_hdmi_disconnect_seconds = 30` in `/etc/photo-frame/config.toml`. If

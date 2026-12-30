@@ -315,15 +315,14 @@ endpoint requires the config-mode basic-auth password.
 
 ## Safe shutdown
 
-The Debian package installs a small root service,
+Each release package installs the small root service
 `photo-frame-hdmi-shutdown.service`, which watches the DRM HDMI connector
 status. Setting `shutdown_on_hdmi_disconnect_seconds` in
 `/etc/photo-frame/config.toml` (for example `30` seconds) makes it queue
 `systemctl poweroff --no-block` after the connector stays disconnected for that
 long. The service is root-only so the unprivileged manager needs no sudoers
-rule or privileged helper. It and the updated `photo-frame-manager` binary are
-installed by the Debian package, not by app-only update bundles, so an existing
-frame must upgrade/reinstall the package once to enable this.
+rule or privileged helper. A frame still on the old `.tar.gz` bundle layout
+needs a clean reinstall with the base and release packages once to enable it.
 
 Monitor buttons such as backlight off or volume are internal to the monitor and
 do not reach the Pi over HDMI; the backlight-off button keeps HDMI hot-plug

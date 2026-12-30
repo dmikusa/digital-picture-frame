@@ -44,8 +44,8 @@ complexity.
 - CI uses `cargo deb --deb-version 0.1.0-abc1234` — no `Cargo.toml` mutation needed.
 - The release tag is `v${BASE_VERSION}` (e.g., `v0.1.0`). CI creates the tag and
   draft release when the first build for that version runs.
-- The update bundle uses the same full version (`0.1.0-abc1234`) and derives its
-  anti-rollback sequence from the semver parts:
+- The release package uses the same full version (`0.1.0-abc1234`) and derives
+  its anti-rollback sequence from the semver parts:
   `major * 1_000_000 + minor * 1_000 + patch`.
 - Once `v${BASE_VERSION}` is published, pushes at that version build nothing.
   Bump the version to start the next release.
@@ -84,7 +84,7 @@ auto-merge. It uses `RENOVATE_TOKEN` so the merge triggers `build.yml`.
 
 **Matrix:**
 - Job A: `ubuntu-22.04` → amd64 `.deb`
-- Job B: `ubuntu-22.04-arm` → arm64 `.deb` and the arm64 update bundle
+- Job B: `ubuntu-22.04-arm` → arm64 base `.deb` and the arm64 release `.deb`
 
 **Steps per job:**
 1. Install system deps: `build-essential`, `pkg-config`, `libdrm-dev`,
@@ -95,12 +95,12 @@ auto-merge. It uses `RENOVATE_TOKEN` so the merge triggers `build.yml`.
 5. Build Rust manager: `cargo build --release --locked`
 6. Install `cargo-deb`
 7. Build `.deb`: `cargo deb --deb-version $FULL_VERSION`
-8. On arm64, build the update bundle:
-   `scripts/build-update-bundle.sh --version $FULL_VERSION --sequence $SEQUENCE`
-9. Upload `.deb` and, on arm64, the bundle + `.sha256` as artifacts
+8. On arm64, build the release package:
+   `scripts/build-release-deb.sh --version $FULL_VERSION --sequence $SEQUENCE`
+9. Upload the base `.deb` and, on arm64, the release `.deb` + `.sha256` as artifacts
 
 **Release job (depends on check and both matrix jobs):**
-1. Download the `.deb` artifacts and the update bundle.
+1. Download the base `.deb` artifacts and the arm64 release `.deb` + `.sha256`.
 2. Create the draft release `v${BASE_VERSION}` if it does not exist.
 3. If it is already a draft, delete its old assets and replace them with this
    build's assets.
@@ -121,7 +121,7 @@ a standard Debian package with minimal boilerplate.
 - `maintainer`: `Daniel Mikusa <dan@mikusa.com>`
 - `depends`: `$auto, imagemagick, libdrm2, libegl1, libgbm1`
 - `recommends`: `usbmount` (optional — any auto-mount solution that mounts under `/media` works)
-- `assets`: Rust binary, C binary, systemd units, config files, env file
+- `assets`: shared config files, env file, and the `/usr/bin/photo-frame-update` wrapper. Release binaries and systemd units are shipped by `scripts/build-release-deb.sh` in `photo-frame-release-*` packages under `/opt/photo-frame/releases/<version>/`.
 - `maintainer-scripts`: `packaging/deb-scripts/`
 
 ### Systemd Units
