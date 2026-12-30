@@ -17,7 +17,7 @@
 use crate::admin_server::{AdminServer, AUTH_USERNAME};
 use crate::config::{write_private_file, Config};
 use crate::control::ControlClient;
-use crate::import::remote::SyncStatus;
+use crate::import::remote::{SyncStatus, SyncTrigger};
 use crate::import::MountEvent;
 use crate::qr;
 use std::collections::HashSet;
@@ -250,6 +250,9 @@ pub struct ConfigEnvironment {
     /// display. Defer it until a request or state change touches the session
     /// instead of repeatedly re-checking the photo index.
     timeout_deferred: bool,
+    /// Shared with the remote-sync thread so the admin UI can request an
+    /// immediate sync.
+    sync_trigger: Arc<SyncTrigger>,
 }
 
 impl ConfigEnvironment {
@@ -273,6 +276,7 @@ impl ConfigEnvironment {
             resume_pending: None,
             first_sync_started_at: 0,
             timeout_deferred: false,
+            sync_trigger: Arc::new(SyncTrigger::new()),
         }
     }
 
@@ -280,6 +284,12 @@ impl ConfigEnvironment {
     /// can update it when a removed source's photos are deleted.
     pub fn with_dedup_set(mut self, dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>) -> Self {
         self.dedup_set = dedup_set;
+        self
+    }
+
+    /// Share the scheduler's manual-sync trigger with the admin server.
+    pub fn with_sync_trigger(mut self, sync_trigger: Arc<SyncTrigger>) -> Self {
+        self.sync_trigger = sync_trigger;
         self
     }
 
@@ -303,6 +313,7 @@ impl ConfigEnvironment {
                 .with_status_path(status_path)
                 .with_photos_dir(self.config.photos_dir.clone())
                 .with_dedup_set(self.dedup_set.clone())
+                .with_sync_trigger(self.sync_trigger.clone())
                 .with_config_save(self.config_path.clone(), self.config.clone()),
         );
         let port = server.port();
@@ -804,6 +815,7 @@ pub fn run_config_mode_loop(
     shutdown: Arc<AtomicBool>,
     event_rx: mpsc::Receiver<MountEvent>,
     dedup_set: Arc<std::sync::Mutex<HashSet<u64>>>,
+    sync_trigger: Arc<SyncTrigger>,
 ) -> io::Result<()> {
     let fallback_ip = detect_fallback_ip();
 
@@ -811,8 +823,9 @@ pub fn run_config_mode_loop(
     let valid_count = crate::index::init_index(&config.photos_dir)?.1.valid_count;
     let startup = desired_mode(valid_count, !config.remote_sources.is_empty());
 
-    let mut env =
-        ConfigEnvironment::new(config, &control_socket_path, config_path).with_dedup_set(dedup_set);
+    let mut env = ConfigEnvironment::new(config, &control_socket_path, config_path)
+        .with_dedup_set(dedup_set)
+        .with_sync_trigger(sync_trigger);
 
     match startup {
         DisplayMode::Slideshow => {

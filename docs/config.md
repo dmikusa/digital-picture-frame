@@ -169,6 +169,15 @@ none, instructions for adding photos from a USB drive. All USB drives share that
 one source, and USB is not stored in `config.toml`. The name `usb` is reserved
 and cannot be used for a remote source.
 
+Each saved remote source has a **Sync** button on the Sources page. It asks the
+remote sync scheduler to run that source immediately instead of waiting for its
+`check_interval_seconds`. The same action is available as
+`POST /api/sources/<name>/sync` (JSON clients receive `{"ok":true,...}`; browser
+form posts redirect back to `/sources`). Pending staged changes for that source
+must be applied on the Finish tab first, since the scheduler syncs the saved
+configuration. A request for a source that is already syncing runs after the
+current sync finishes.
+
 Deleting a remote source in the UI is staged like other changes. When the change
 is applied on the **Finish** tab, the frame deletes the local files and index
 rows attributed to the removed source and drops their hashes from the dedup set.

@@ -64,6 +64,52 @@ struct SourceState {
     params: HashMap<String, String>,
 }
 
+/// In-process requests to run a source's sync immediately instead of waiting
+/// for its interval. Shared between the admin server and the sync scheduler.
+#[derive(Debug, Default)]
+pub struct SyncTrigger {
+    requested: Mutex<HashSet<String>>,
+}
+
+impl SyncTrigger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Request an immediate sync for `name`.
+    pub fn request(&self, name: &str) {
+        self.lock().insert(name.to_string());
+    }
+
+    /// Consume a pending request for `name`, returning true if it was queued.
+    pub fn take(&self, name: &str) -> bool {
+        self.lock().remove(name)
+    }
+
+    /// True when any source has a pending manual sync request.
+    pub fn has_pending(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
+    /// Drop requests for sources that are no longer configured so the
+    /// scheduler cannot wake forever on stale names.
+    pub fn retain_configured(&self, config: &Config) {
+        let configured: HashSet<&str> = config
+            .remote_sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        self.lock()
+            .retain(|name| configured.contains(name.as_str()));
+    }
+}
+
 /// Runs the remote-source sync loop in a dedicated thread.
 ///
 /// `config_path` is watched for changes so sources added through config mode
@@ -73,6 +119,7 @@ pub fn run_sync_scheduler(
     config_path: PathBuf,
     dedup_set: Arc<Mutex<HashSet<u64>>>,
     shutdown: Arc<AtomicBool>,
+    sync_trigger: Arc<SyncTrigger>,
 ) -> io::Result<()> {
     let mut config = config;
     let mut cursor_path = config.photos_dir.join("sync-cursors.json");
@@ -150,11 +197,14 @@ pub fn run_sync_scheduler(
             })
             .collect();
 
+        sync_trigger.retain_configured(&config);
+
         for source in &sources {
             let last_sync = source_last_sync(&source.name, &cursors, &status);
             let last_attempt = last_attempts.get(&source.name).copied();
+            let forced = sync_trigger.take(&source.name);
 
-            if !is_due(last_sync, last_attempt, source.interval_secs, unix_now()) {
+            if !forced && !is_due(last_sync, last_attempt, source.interval_secs, unix_now()) {
                 continue;
             }
 
@@ -209,8 +259,9 @@ pub fn run_sync_scheduler(
             }
             std::thread::sleep(Duration::from_millis(500));
             // Wake immediately for a config change so newly added sources
-            // start syncing without waiting out the current interval.
-            if reloader.modified() {
+            // start syncing without waiting out the current interval, or for
+            // a manual sync request from the admin UI.
+            if reloader.modified() || sync_trigger.has_pending() {
                 break;
             }
         }
@@ -775,6 +826,91 @@ mod tests {
         assert_eq!(parse_iso8601("2021-01-01T00:00:00Z"), Some(1609459200));
         assert_eq!(parse_iso8601("2015-05-12T15:50:38Z"), Some(1431445838));
         assert!(parse_iso8601("invalid").is_none());
+    }
+
+    #[test]
+    fn test_sync_trigger_queues_and_prunes_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config_with_sources(dir.path(), &["Keep"]);
+        let trigger = SyncTrigger::new();
+        assert!(!trigger.has_pending());
+
+        trigger.request("Keep");
+        trigger.request("Removed");
+        assert!(trigger.has_pending());
+
+        trigger.retain_configured(&config);
+        assert!(trigger.take("Keep"));
+        assert!(!trigger.has_pending());
+        assert!(!trigger.take("Keep"));
+    }
+
+    #[test]
+    fn test_manual_sync_trigger_runs_source_before_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "photos_dir = {:?}\ndisplay_socket_path = \"/tmp/sock\"\nnative_resolution = \"32x32\"\n\n[[remote_sources]]\ntype = \"unknown\"\nname = \"One\"\ncheck_interval_seconds = 86400\n",
+                photos
+            ),
+        )
+        .unwrap();
+        let config = Config::from_file(&config_path).unwrap();
+        let dedup = Arc::new(Mutex::new(HashSet::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::new(SyncTrigger::new());
+        let config_for_thread = config.clone();
+        let path_for_thread = config_path.clone();
+        let dedup_for_thread = dedup.clone();
+        let shutdown_for_thread = shutdown.clone();
+        let trigger_for_thread = trigger.clone();
+        let handle = std::thread::spawn(move || {
+            run_sync_scheduler(
+                config_for_thread,
+                path_for_thread,
+                dedup_for_thread,
+                shutdown_for_thread,
+                trigger_for_thread,
+            )
+            .unwrap();
+        });
+
+        let status_path = photos.join("sync-status.json");
+        let current_sync = || {
+            std::fs::read_to_string(&status_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<SyncStatus>(&text).ok())
+                .and_then(|status| status.sources.get("One").and_then(|s| s.last_sync))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_sync = loop {
+            if let Some(ts) = current_sync() {
+                break ts;
+            }
+            assert!(Instant::now() < deadline, "initial sync did not run");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        // Give the scheduler a moment so a triggered sync has a newer timestamp.
+        std::thread::sleep(Duration::from_millis(1100));
+        trigger.request("One");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let latest = current_sync().unwrap_or(first_sync);
+            if latest > first_sync {
+                break;
+            }
+            assert!(Instant::now() < deadline, "manual sync request was not run");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
     }
 
     #[test]

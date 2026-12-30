@@ -272,6 +272,9 @@ fn main() {
     // Shared channel for USB mount events (config mode + USB watcher)
     let (event_tx, event_rx) = mpsc::channel::<import::MountEvent>();
 
+    // Manual sync requests from the admin UI to the remote sync scheduler.
+    let sync_trigger = Arc::new(import::remote::SyncTrigger::new());
+
     // Spawn USB watcher thread
     let usb_photos_dir = config.photos_dir.clone();
     let usb_index_dir = config.photos_dir.clone();
@@ -296,6 +299,7 @@ fn main() {
     let mode_config_path = config_path.clone();
     let mode_shutdown = shutdown.clone();
     let mode_dedup_set = dedup_set.clone();
+    let mode_sync_trigger = sync_trigger.clone();
     let control_socket = config.control_socket_path.clone();
     let _mode_handle = std::thread::spawn(move || {
         if let Err(e) = photo_frame_manager::config_mode::run_config_mode_loop(
@@ -305,6 +309,7 @@ fn main() {
             mode_shutdown,
             event_rx,
             mode_dedup_set,
+            mode_sync_trigger,
         ) {
             log::error!("Config mode error: {}", e);
         }
@@ -316,12 +321,14 @@ fn main() {
     let sync_config_path = config_path.clone();
     let sync_dedup = dedup_set.clone();
     let sync_shutdown = shutdown.clone();
+    let sync_scheduler_trigger = sync_trigger;
     let _sync_handle = std::thread::spawn(move || {
         if let Err(e) = photo_frame_manager::import::remote::run_sync_scheduler(
             sync_config,
             sync_config_path,
             sync_dedup,
             sync_shutdown,
+            sync_scheduler_trigger,
         ) {
             log::error!("Remote sync scheduler error: {}", e);
         }
