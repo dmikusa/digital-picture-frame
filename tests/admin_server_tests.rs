@@ -23,6 +23,7 @@
 
 use photo_frame_manager::admin_server::{AdminServer, MAX_BODY_BYTES};
 use photo_frame_manager::config::{AspectRatioMode, Config, RemoteSourceConfig};
+use photo_frame_manager::import::remote::SyncTrigger;
 use photo_frame_manager::index;
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
@@ -86,11 +87,11 @@ impl TestServer {
     }
 
     fn start_with(sources: Vec<RemoteSourceConfig>) -> Self {
-        Self::start_full(sources, None, None, None)
+        Self::start_full(sources, None, None, None, None)
     }
 
     fn start_with_status(sources: Vec<RemoteSourceConfig>, status_path: Option<PathBuf>) -> Self {
-        Self::start_full(sources, status_path, None, None)
+        Self::start_full(sources, status_path, None, None, None)
     }
 
     fn start_with_config_save(
@@ -98,7 +99,7 @@ impl TestServer {
         path: PathBuf,
         base: Config,
     ) -> Self {
-        Self::start_full(sources, None, Some((path, base)), None)
+        Self::start_full(sources, None, Some((path, base)), None, None)
     }
 
     fn start_with_library(
@@ -106,7 +107,14 @@ impl TestServer {
         photos_dir: PathBuf,
         dedup_set: Arc<Mutex<HashSet<u64>>>,
     ) -> Self {
-        Self::start_full(sources, None, None, Some((photos_dir, dedup_set)))
+        Self::start_full(sources, None, None, Some((photos_dir, dedup_set)), None)
+    }
+
+    fn start_with_sync_trigger(
+        sources: Vec<RemoteSourceConfig>,
+        trigger: Arc<SyncTrigger>,
+    ) -> Self {
+        Self::start_full(sources, None, None, None, Some(trigger))
     }
 
     fn start_full(
@@ -114,6 +122,7 @@ impl TestServer {
         status_path: Option<PathBuf>,
         save_target: Option<(PathBuf, Config)>,
         library: Option<(PathBuf, Arc<Mutex<HashSet<u64>>>)>,
+        sync_trigger: Option<Arc<SyncTrigger>>,
     ) -> Self {
         let lock = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut server =
@@ -126,6 +135,9 @@ impl TestServer {
         }
         if let Some((photos_dir, dedup_set)) = library {
             server = server.with_photos_dir(photos_dir).with_dedup_set(dedup_set);
+        }
+        if let Some(trigger) = sync_trigger {
+            server = server.with_sync_trigger(trigger);
         }
         let server = Arc::new(server);
         let port = server.port();
@@ -462,6 +474,73 @@ fn delete_api_still_returns_json_and_removes_source() {
     assert!(content_type(&response).starts_with("application/json"));
     assert_eq!(response.text().unwrap(), r#"{"ok":true}"#);
     assert!(s.server.take_sources().is_empty());
+}
+
+#[test]
+fn sync_button_requests_immediate_sync_for_saved_source() {
+    let trigger = Arc::new(SyncTrigger::new());
+    let s = TestServer::start_with_sync_trigger(
+        vec![staged_source(
+            "dropbox",
+            "My Source",
+            &[("access_token", "sl.x")],
+        )],
+        trigger.clone(),
+    );
+
+    let page = s.get("/sources").text().expect("read sources page");
+    assert!(
+        page.contains("action=\"/api/sources/My%20Source/sync\""),
+        "sync form missing: {page}"
+    );
+    assert!(
+        page.contains(">Sync</button>"),
+        "sync button missing: {page}"
+    );
+
+    let response = s.post_empty_form("/api/sources/My%20Source/sync");
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sources");
+    assert!(trigger.take("My Source"));
+
+    let response = s.post_json("/api/sources/My%20Source/sync", "{}");
+    assert_eq!(response.status(), 200);
+    assert!(content_type(&response).starts_with("application/json"));
+    assert!(
+        response.text().unwrap().contains("Sync requested"),
+        "JSON response should confirm the request"
+    );
+    assert!(trigger.take("My Source"));
+}
+
+#[test]
+fn sync_rejects_unapplied_or_missing_source() {
+    let trigger = Arc::new(SyncTrigger::new());
+    let s = TestServer::start_with_sync_trigger(
+        vec![staged_source(
+            "dropbox",
+            "My Source",
+            &[("access_token", "sl.x")],
+        )],
+        trigger.clone(),
+    );
+
+    assert_eq!(s.post_empty_form("/api/sources/My%20Source").status(), 303);
+    let response = s.post_empty_form("/api/sources/My%20Source/sync");
+    assert_eq!(response.status(), 400);
+    assert!(!trigger.has_pending());
+
+    let response = s.post_json("/api/sources/Nope/sync", "{}");
+    assert_eq!(response.status(), 404);
+
+    let save = s.post_form(
+        "/api/sources/dropbox",
+        &[("name", "New One"), ("access_token", "sl.y")],
+    );
+    assert_eq!(save.status(), 303);
+    let response = s.post_json("/api/sources/New%20One/sync", "{}");
+    assert_eq!(response.status(), 400);
+    assert!(!trigger.has_pending());
 }
 
 #[test]

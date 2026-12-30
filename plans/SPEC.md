@@ -325,6 +325,11 @@ idle timeout) and on shutdown.
   that source and removes their hashes from the dedup set, so re-adding the
   source can import them again. Revert and leaving without applying keep the
   photos.
+- Each saved remote source has a **Sync** button on `/sources` that posts to
+  `/api/sources/<name>/sync`. It requests an immediate run from the remote sync
+  scheduler (waking it from its interval sleep) without changing config or
+  cursors. The scheduler synced name must match the saved configuration; staged
+  add/update/removal changes must be applied or reverted first.
 - `GET /api/sources` and `GET /api/status` redact sensitive parameter values
   (`access_token`, `api_key`, `refresh_token`, `client_id`, `client_secret`,
   `app_key`, `app_secret`, `service_account_json`) as `"***"`. Staging,
@@ -337,7 +342,7 @@ Routes:
 | Route | Method | Description |
 |-------|--------|-------------|
 | `/` | GET | Dashboard with staged source cards and save guidance |
-| `/sources` | GET | Source list with delete forms |
+| `/sources` | GET | Source list with sync and delete forms |
 | `/sources/add` | GET | Source type picker |
 | `/sources/dropbox` | GET | Dropbox form |
 | `/sources/google-drive` | GET | Public Google Drive form |
@@ -349,6 +354,7 @@ Routes:
 | `/api/sources/google-drive` | POST | Stage a Google Drive source |
 | `/api/sources/google-photos` | POST | Stage a Google Photos source |
 | `/api/sources/<name>` | DELETE / POST | Remove a staged source |
+| `/api/sources/<name>/sync` | POST | Request an immediate sync for a saved source |
 | `/api/status` | GET | Staged sources, USB photo count/status, plus `sync-status.json` (credentials redacted) |
 | `/api/revert` | POST | Restore staged sources to the saved list |
 | `/api/finish` | POST | Validate, save, remove deleted sources' photos, and stop the server; 400 on invalid input or no active sources, 500 on save/removal failure |

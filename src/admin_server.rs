@@ -15,6 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::config::{Config, RemoteSourceConfig};
+use crate::import::remote::SyncTrigger;
 use askama::Template;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -195,6 +196,7 @@ pub struct AdminServer {
     last_request: Arc<Mutex<Instant>>,
     status_path: Option<PathBuf>,
     save_target: Option<ConfigSaveTarget>,
+    sync_trigger: Arc<SyncTrigger>,
 }
 
 impl AdminServer {
@@ -216,6 +218,7 @@ impl AdminServer {
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: None,
             save_target: None,
+            sync_trigger: Arc::new(SyncTrigger::new()),
         })
     }
 
@@ -244,6 +247,13 @@ impl AdminServer {
     /// drops their hashes and allows those photos to be imported again later.
     pub fn with_dedup_set(mut self, dedup_set: Arc<Mutex<HashSet<u64>>>) -> Self {
         self.dedup_set = Some(dedup_set);
+        self
+    }
+
+    /// Share the scheduler's manual-sync trigger so the UI can request an
+    /// immediate sync for a source.
+    pub fn with_sync_trigger(mut self, sync_trigger: Arc<SyncTrigger>) -> Self {
+        self.sync_trigger = sync_trigger;
         self
     }
 
@@ -413,6 +423,10 @@ impl AdminServer {
             }
             (Method::Post, "/api/sources/google-photos") => {
                 self.api_save_source(request, "google_photos")
+            }
+            (Method::Post, p) if sync_source_from_path(p).is_some() => {
+                let name = sync_source_from_path(p).expect("checked by guard");
+                self.api_sync_source(&name, is_form_request(request))
             }
             (Method::Delete, p) if p.starts_with("/api/sources/") => {
                 let name = decode_path_segment(&p["/api/sources/".len()..]);
@@ -590,6 +604,60 @@ impl AdminServer {
         let mut sources = lock_or_recover(&self.staged_sources);
         sources.retain(|s| s.name != name);
         json_response(200, r#"{"ok":true}"#)
+    }
+
+    /// Request an immediate sync for a saved source.
+    ///
+    /// Pending staged changes mean the scheduler does not yet know the new
+    /// source parameters, so require them to be applied first.
+    fn api_sync_source(&self, name: &str, html: bool) -> Response<Box<dyn std::io::Read + Send>> {
+        let staged = lock_or_recover(&self.staged_sources).clone();
+        let saved = self.initial_sources.iter().find(|s| s.name == name);
+        let current = staged.iter().find(|s| s.name == name);
+
+        if let (Some(saved), Some(current)) = (saved, current) {
+            if saved == current {
+                self.sync_trigger.request(name);
+                log::info!("Manual sync requested for source \"{name}\"");
+                return if html {
+                    redirect_response("/sources")
+                } else {
+                    json_response(
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "source": name,
+                            "message": format!("Sync requested for \"{name}\"."),
+                        })
+                        .to_string(),
+                    )
+                };
+            }
+        }
+
+        let (code, message) = if saved.is_none() && current.is_none() {
+            (404, format!("Source \"{name}\" not found."))
+        } else if saved.is_some() && current.is_none() {
+            (
+                400,
+                format!("Source \"{name}\" is scheduled for removal. Apply or revert changes before syncing."),
+            )
+        } else if saved.is_none() {
+            (
+                400,
+                "Apply changes on the Finish tab before syncing this source.".to_string(),
+            )
+        } else {
+            (
+                400,
+                "Apply pending source changes before syncing this source.".to_string(),
+            )
+        };
+        if html {
+            html_error(code, &message)
+        } else {
+            json_error(code, &message)
+        }
     }
 
     fn api_status(&self) -> Response<Box<dyn std::io::Read + Send>> {
@@ -1113,6 +1181,15 @@ fn decode_path_segment(segment: &str) -> String {
         .next()
         .map(|(name, _)| name.into_owned())
         .unwrap_or_else(|| segment.to_string())
+}
+
+/// Extract the source name from `/api/sources/<encoded-name>/sync`.
+fn sync_source_from_path(path: &str) -> Option<String> {
+    let encoded = path.strip_prefix("/api/sources/")?.strip_suffix("/sync")?;
+    if encoded.is_empty() {
+        return None;
+    }
+    Some(decode_path_segment(encoded))
 }
 
 fn serve_html(body: String) -> Response<Box<dyn std::io::Read + Send>> {
@@ -1694,6 +1771,7 @@ mod tests {
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(PathBuf::from("/nonexistent/sync-status.json")),
             save_target: None,
+            sync_trigger: Arc::new(SyncTrigger::new()),
         };
         assert_eq!(server.read_sync_status(), serde_json::json!({}));
 
@@ -1732,6 +1810,7 @@ mod tests {
             last_request: Arc::new(Mutex::new(Instant::now())),
             status_path: Some(path),
             save_target: None,
+            sync_trigger: Arc::new(SyncTrigger::new()),
         };
         let status = server.read_sync_status();
         assert_eq!(status["sources"]["My Dropbox"]["last_sync"], 123);
