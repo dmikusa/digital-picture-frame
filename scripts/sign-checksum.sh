@@ -15,10 +15,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-# Sign a bundle's `.sha256` file with an OpenSSH Ed25519 key.
+# Sign a release package's `.sha256` file with an OpenSSH Ed25519 key.
 #
 #   UPDATE_SIGNING_KEY="$(cat update-signing-2026-10)" \
-#     scripts/sign-checksum.sh photo-frame-0.2.0-arm64.tar.gz.sha256
+#     scripts/sign-checksum.sh photo-frame-release-0.2.0-arm64.deb.sha256
 #
 # The output is the standard armored OpenSSH signature format produced by
 # `ssh-keygen -Y sign -n photo-frame-update`. photo-frame-update verifies it

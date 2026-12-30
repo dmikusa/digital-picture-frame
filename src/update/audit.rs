@@ -38,9 +38,9 @@ pub struct AuditRecord<'a> {
     pub to: Option<&'a str>,
     /// Bundle sequence, when known.
     pub sequence: Option<u64>,
-    /// Trusted key ID that signed the bundle, when known.
+    /// Trusted key ID that signed the package, when known.
     pub key_id: Option<&'a str>,
-    /// Local path or URL the bundle came from.
+    /// Local path or URL the package came from.
     pub source: Option<&'a str>,
     /// `success`, `failed`, `rolled_back`, `confirmed`, `cleared`, ...
     pub result: &'a str,
@@ -141,7 +141,7 @@ mod tests {
                 to: Some("0.2.1"),
                 sequence: Some(42),
                 key_id: Some("test-2026"),
-                source: Some("/tmp/bundle.tar.gz"),
+                source: Some("/tmp/photo-frame-release.deb"),
                 result: "success",
                 detail: None,
             },
@@ -191,14 +191,14 @@ mod tests {
             &AuditRecord {
                 action: "install",
                 result: "failed",
-                source: Some("https://example.com/bundle.tar.gz?token=secret#frag"),
+                source: Some("https://example.com/photo-frame-release.deb?token=secret#frag"),
                 detail: Some("bad signature\nline two"),
                 ..AuditRecord::default()
             },
         )
         .unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("source=https://example.com/bundle.tar.gz "));
+        assert!(text.contains("source=https://example.com/photo-frame-release.deb "));
         assert!(!text.contains("secret"));
         assert_eq!(text.lines().count(), 1);
     }

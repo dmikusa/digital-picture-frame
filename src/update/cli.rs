@@ -17,13 +17,13 @@
 //! Command line for `photo-frame-update`.
 //!
 //! Argument parsing is manual and small on purpose: this binary runs as root
-//! and is shipped inside the app bundle, so it should stay easy to audit.
+//! and is shipped inside each release package, so it should stay easy to audit.
 
 use crate::update::health::{HealthCheck, Services};
 use crate::update::keys::TRUSTED_KEYS;
 use crate::update::{
-    gc, guard, install, list_releases, rollback, status, GuardAction, InstallOptions, Paths,
-    DEFAULT_LOG_PATH, DEFAULT_ROOT, DEFAULT_STATE_DIR,
+    adopt, gc, guard, install, list_releases, rollback, status, GuardAction, InstallOptions, Paths,
+    RealBackend, DEFAULT_LOG_PATH, DEFAULT_ROOT, DEFAULT_STATE_DIR, DEFAULT_SYSTEMD_DIR,
 };
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -51,6 +51,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "status" => command_status(rest),
         "gc" => command_gc(rest),
         "guard" => command_guard(rest),
+        "adopt" => command_adopt(rest),
         "keys" => command_keys(rest),
         other => {
             eprintln!("error: unknown command '{}'", other);
@@ -70,7 +71,7 @@ fn command_install(args: &[String]) -> i32 {
         Err(err) => return usage_error(&err),
     };
     if parsed.positional.len() != 1 {
-        return usage_error("install requires exactly one bundle path or https:// URL");
+        return usage_error("install requires exactly one release package path or https:// URL");
     }
 
     let paths = parsed.paths();
@@ -80,6 +81,7 @@ fn command_install(args: &[String]) -> i32 {
     } else {
         HealthCheck::system(services.clone())
     };
+    let backend = RealBackend;
     let options = InstallOptions {
         paths: &paths,
         source: &parsed.positional[0],
@@ -88,6 +90,7 @@ fn command_install(args: &[String]) -> i32 {
         services,
         health,
         no_restart: parsed.no_restart,
+        backend: &backend,
     };
 
     match install(&options) {
@@ -128,7 +131,8 @@ fn command_rollback(args: &[String]) -> i32 {
     } else {
         HealthCheck::system(services.clone())
     };
-    match rollback(&paths, &services, &health, parsed.no_restart) {
+    let backend = RealBackend;
+    match rollback(&paths, &backend, &services, &health, parsed.no_restart) {
         Ok(report) => {
             println!(
                 "rolled back from {} to {}",
@@ -254,7 +258,8 @@ fn command_gc(args: &[String]) -> i32 {
         return usage_error("gc takes no positional arguments");
     }
 
-    match gc(&parsed.paths()) {
+    let backend = RealBackend;
+    match gc(&parsed.paths(), &backend) {
         Ok(report) => {
             if report.removed.is_empty() {
                 println!("nothing to remove ({} releases kept)", report.kept.len());
@@ -287,8 +292,10 @@ fn command_guard(args: &[String]) -> i32 {
     } else {
         HealthCheck::system(Services::default())
     };
+    let backend = RealBackend;
     match guard(
         &paths,
+        &backend,
         Duration::from_secs(parsed.grace_seconds),
         &health,
         parsed.no_restart,
@@ -309,6 +316,41 @@ fn command_guard(args: &[String]) -> i32 {
                     report.version.as_deref().unwrap_or("-")
                 ),
             }
+            EXIT_OK
+        }
+        Err(err) => fail(&err),
+    }
+}
+
+fn command_adopt(args: &[String]) -> i32 {
+    if wants_help(args) {
+        print_help();
+        return EXIT_OK;
+    }
+    let parsed = match parse(args, false, false) {
+        Ok(parsed) => parsed,
+        Err(err) => return usage_error(&err),
+    };
+    if parsed.positional.len() != 2 {
+        return usage_error("adopt requires <version> <sequence>");
+    }
+    let sequence = match parsed.positional[1].parse::<u64>() {
+        Ok(sequence) => sequence,
+        Err(_) => {
+            return usage_error("adopt sequence must be a non-negative integer");
+        }
+    };
+    let paths = parsed.paths();
+    let backend = RealBackend;
+    match adopt(
+        &paths,
+        &backend,
+        &parsed.positional[0],
+        sequence,
+        parsed.no_restart,
+    ) {
+        Ok(report) => {
+            println!("adopted {} (sequence {})", report.version, report.sequence);
             EXIT_OK
         }
         Err(err) => fail(&err),
@@ -339,6 +381,7 @@ struct Options {
     root: PathBuf,
     state_dir: PathBuf,
     log_path: PathBuf,
+    systemd_dir: PathBuf,
     no_restart: bool,
     sha256: Option<String>,
     grace_seconds: u64,
@@ -351,6 +394,7 @@ impl Options {
             root: self.root.clone(),
             state_dir: self.state_dir.clone(),
             log_path: self.log_path.clone(),
+            systemd_dir: self.systemd_dir.clone(),
         }
     }
 }
@@ -364,6 +408,7 @@ fn parse(
         root: PathBuf::from(DEFAULT_ROOT),
         state_dir: PathBuf::from(DEFAULT_STATE_DIR),
         log_path: PathBuf::from(DEFAULT_LOG_PATH),
+        systemd_dir: PathBuf::from(DEFAULT_SYSTEMD_DIR),
         no_restart: false,
         sha256: None,
         grace_seconds: 0,
@@ -384,6 +429,10 @@ fn parse(
             }
             "--log" => {
                 options.log_path = PathBuf::from(take_value(args, &mut index, "--log")?);
+                continue;
+            }
+            "--systemd-dir" => {
+                options.systemd_dir = PathBuf::from(take_value(args, &mut index, "--systemd-dir")?);
                 continue;
             }
             "--no-restart" => {
@@ -449,16 +498,16 @@ fn print_help() {
     println!("Usage: photo-frame-update <command> [options]");
     println!();
     println!("Commands:");
-    println!("  install <path|https-url>   Verify and install a release bundle");
+    println!("  install <path|https-url>   Verify and install a release .deb package");
     println!("  rollback                   Activate the recorded previous release");
     println!("  list                       Show installed releases");
     println!("  status                     Show update state");
-    println!("  gc                         Remove old releases");
+    println!("  gc                         Purge old release packages and directories");
     println!("  guard                      Confirm or revert an unconfirmed update");
     println!("  keys                       List trusted signing key IDs");
     println!();
     println!("Options:");
-    println!("  --sha256 <hex>        Expected bundle hash (required for HTTPS URLs)");
+    println!("  --sha256 <hex>        Expected package hash (required for HTTPS URLs)");
     println!(
         "  --root <dir>          Install root (default {})",
         DEFAULT_ROOT
@@ -472,6 +521,10 @@ fn print_help() {
     println!(
         "  --log <file>          Audit log (default {})",
         DEFAULT_LOG_PATH
+    );
+    println!(
+        "  --systemd-dir <dir>   Systemd unit dir (default {})",
+        DEFAULT_SYSTEMD_DIR
     );
     println!("  -h, --help            Show this help");
 }
@@ -501,25 +554,28 @@ mod tests {
 
     #[test]
     fn test_parse_defaults() {
-        let parsed = parse(&args(&["bundle.tar.gz"]), true, false).unwrap();
+        let parsed = parse(&args(&["release.deb"]), true, false).unwrap();
         assert_eq!(parsed.root, PathBuf::from(DEFAULT_ROOT));
         assert_eq!(parsed.state_dir, PathBuf::from(DEFAULT_STATE_DIR));
         assert_eq!(parsed.log_path, PathBuf::from(DEFAULT_LOG_PATH));
+        assert_eq!(parsed.systemd_dir, PathBuf::from(DEFAULT_SYSTEMD_DIR));
         assert!(!parsed.no_restart);
-        assert_eq!(parsed.positional, vec!["bundle.tar.gz".to_string()]);
+        assert_eq!(parsed.positional, vec!["release.deb".to_string()]);
     }
 
     #[test]
     fn test_parse_overrides() {
         let parsed = parse(
             &args(&[
-                "bundle.tar.gz",
+                "release.deb",
                 "--root",
                 "/tmp/root",
                 "--state-dir",
                 "/tmp/state",
                 "--log",
                 "/tmp/log",
+                "--systemd-dir",
+                "/tmp/systemd",
                 "--sha256",
                 "abc",
                 "--no-restart",
@@ -531,6 +587,7 @@ mod tests {
         assert_eq!(parsed.root, PathBuf::from("/tmp/root"));
         assert_eq!(parsed.state_dir, PathBuf::from("/tmp/state"));
         assert_eq!(parsed.log_path, PathBuf::from("/tmp/log"));
+        assert_eq!(parsed.systemd_dir, PathBuf::from("/tmp/systemd"));
         assert_eq!(parsed.sha256.as_deref(), Some("abc"));
         assert!(parsed.no_restart);
     }
@@ -583,7 +640,7 @@ mod tests {
         // No network access is attempted: the scheme is rejected first.
         let code = run(args(&[
             "install",
-            "http://example.com/bundle.tar.gz",
+            "http://example.com/photo-frame-release-0.2.1-arm64.deb",
             "--sha256",
             &"0".repeat(64),
             "--no-restart",

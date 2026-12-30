@@ -34,10 +34,9 @@ askama = "0.16"
 serde_urlencoded = "0.7"
 form_urlencoded = "1"
 # Signed app updates: raw Ed25519 verification over the release sidecar, plus
-# SHA-256 and safe tar extraction. All small, pure-Rust, and synchronous.
+# SHA-256. Small, pure-Rust, and synchronous.
 ed25519-dalek = "3"
 sha2 = "0.11"
-tar = "0.4"
 
 [build-dependencies]
 base64 = "0.23"
@@ -49,15 +48,9 @@ priority = "optional"
 depends = "$auto, imagemagick, libdrm2, libegl1, libgbm1"
 recommends = "usbmount, avahi-daemon"
 assets = [
-    ["target/release/photo-frame-manager", "usr/bin/photo-frame-manager", "755"],
-    ["target/release/photo-frame-update", "usr/bin/photo-frame-update", "755"],
-    ["c/photo-frame-display", "usr/bin/photo-frame-display", "755"],
+    ["packaging/photo-frame-update-wrapper", "usr/bin/photo-frame-update", "755"],
     ["packaging/config.toml", "etc/photo-frame/config.toml", "644"],
     ["packaging/display.env", "etc/photo-frame/display.env", "644"],
-    ["packaging/photo-frame-display.service", "lib/systemd/system/", "644"],
-    ["packaging/photo-frame-manager.service", "lib/systemd/system/", "644"],
-    ["packaging/photo-frame-hdmi-shutdown.service", "lib/systemd/system/", "644"],
-    ["packaging/photo-frame-update-guard.service", "lib/systemd/system/", "644"],
 ]
 maintainer-scripts = "packaging/deb-scripts/"
 

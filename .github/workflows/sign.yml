@@ -7,8 +7,8 @@ name: Sign Release Checksums
 #
 # It downloads each `*.sha256` asset from an existing release, signs the exact
 # bytes with the Ed25519 OpenSSH key held in the environment secret, and uploads
-# the `<bundle>.sha256.sig` signature next to it. photo-frame-update fetches
-# `<bundle>.sha256` and `<bundle>.sha256.sig` from the same location.
+# the `<release>.deb.sha256.sig` signature next to it. photo-frame-update fetches
+# `<release>.deb.sha256` and `<release>.deb.sha256.sig` from the same location.
 
 on:
   workflow_dispatch:

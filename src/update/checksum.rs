@@ -27,12 +27,12 @@ pub const SHA256_HEX_LEN: usize = 64;
 
 const READ_BUFFER: usize = 64 * 1024;
 
-/// A parsed `<bundle>.sha256` sidecar: `sha256sum` format.
+/// A parsed `<package>.sha256` sidecar: `sha256sum` format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sidecar {
     /// Lowercase hex digest.
     pub sha256: String,
-    /// Filename recorded by `sha256sum` (not used to locate the bundle).
+    /// Filename recorded by `sha256sum` (not used to locate the package).
     pub filename: String,
 }
 
@@ -43,7 +43,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(&hasher.finalize())
 }
 
-/// Hash a file, streaming so a large bundle never sits in memory.
+/// Hash a file, streaming so a large package never sits in memory.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)
         .map_err(|e| UpdateError::Io(format!("failed to open {}: {}", path.display(), e)))?;
@@ -191,19 +191,20 @@ mod tests {
 
     #[test]
     fn test_parse_sidecar() {
-        let sidecar = parse_sidecar(format!("{}  photo-frame-0.2.1.tar.gz\n", DIGEST).as_bytes())
-            .expect("sidecar should parse");
+        let sidecar =
+            parse_sidecar(format!("{}  photo-frame-release-0.2.1-arm64.deb\n", DIGEST).as_bytes())
+                .expect("sidecar should parse");
         assert_eq!(sidecar.sha256, DIGEST);
-        assert_eq!(sidecar.filename, "photo-frame-0.2.1.tar.gz");
+        assert_eq!(sidecar.filename, "photo-frame-release-0.2.1-arm64.deb");
 
-        let binary_mode = parse_sidecar(format!("{} *bundle.tar.gz", DIGEST).as_bytes()).unwrap();
-        assert_eq!(binary_mode.filename, "bundle.tar.gz");
+        let binary_mode = parse_sidecar(format!("{} *release.deb", DIGEST).as_bytes()).unwrap();
+        assert_eq!(binary_mode.filename, "release.deb");
     }
 
     #[test]
     fn test_parse_sidecar_rejects_malformed() {
         assert!(parse_sidecar(b"").is_err());
-        assert!(parse_sidecar(b"not-a-hash  file.tar.gz\n").is_err());
+        assert!(parse_sidecar(b"not-a-hash  file.deb\n").is_err());
         assert!(parse_sidecar(DIGEST.as_bytes()).is_err());
         assert!(parse_sidecar(format!("{}  a\n{}  b\n", DIGEST, DIGEST).as_bytes()).is_err());
         assert!(parse_sidecar(format!("{}  a  extra\n", DIGEST).as_bytes()).is_err());
@@ -212,8 +213,8 @@ mod tests {
 
     #[test]
     fn test_verify_sha256_detects_mismatch() {
-        assert!(verify_sha256(DIGEST, &DIGEST.to_uppercase(), "bundle").is_ok());
-        let err = verify_sha256(DIGEST, &"0".repeat(64), "bundle").unwrap_err();
+        assert!(verify_sha256(DIGEST, &DIGEST.to_uppercase(), "package").is_ok());
+        let err = verify_sha256(DIGEST, &"0".repeat(64), "package").unwrap_err();
         match err {
             UpdateError::Verification(message) => assert!(message.contains("SHA-256 mismatch")),
             other => panic!("unexpected error: {other:?}"),

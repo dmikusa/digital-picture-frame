@@ -34,21 +34,24 @@ A web OAuth callback and the device flow are not supported: the admin UI is plai
 
 ## Updates
 
-Application updates use signed release bundles and `photo-frame-update`. The
-`.deb` seeds the first release under `/opt/photo-frame/releases`; later releases
-are verified against Ed25519 keys compiled into the updater, unpacked into a new
-release directory, and activated by flipping a `current` symlink. A health check
-waits 30 seconds for both services and both sockets, and
-`photo-frame-update-guard.service` confirms or rolls back an unconfirmed release
-on the next boot. The OS is not part of a bundle: Debian security fixes come from
+Application updates use signed unique `photo-frame-release-<version>` Debian
+packages and `photo-frame-update`. The base `photo-frame-manager` package owns
+shared config and directories; each release package installs only into its own
+`/opt/photo-frame/releases/<version>/` directory and stays installed alongside
+the others until GC. Releases are verified against Ed25519 keys compiled into the
+updater, installed with apt/dpkg, and activated by flipping a `current` symlink
+that also switches the systemd unit symlinks. A health check waits 30 seconds
+for both services and both sockets, and `photo-frame-update-guard.service`
+confirms or rolls back an unconfirmed release on the next boot. The OS is not
+part of a release package: Debian security fixes come from
 `unattended-upgrades`, and the kernel and firmware are updated by hand about
 twice a year over a VPN.
 
-CI builds the `.deb` packages and the arm64 update bundle, and opens the draft
-release. Signing is still a manual, protected GitHub Actions workflow. See
-[docs/updates.md](docs/updates.md) for the bundle layout, commands, signing and
-key rotation, the release process, the remote access policy, and recovery
-procedures.
+CI builds the base `.deb` packages and the arm64 release `.deb`, and opens the
+draft release. Signing is still a manual, protected GitHub Actions workflow. See
+[docs/updates.md](docs/updates.md) for the release package layout, commands,
+signing and key rotation, the release process, the remote access policy, and
+recovery procedures.
 
 ## How it fits together
 
@@ -207,7 +210,7 @@ photo-frame/
 - [docs/running.md](docs/running.md) — How to run the apps locally.
 - [docs/config.md](docs/config.md) — Configuration reference.
 - [docs/deployment.md](docs/deployment.md) — DietPi setup, packaging, and installation.
-- [docs/updates.md](docs/updates.md) — Signed update bundles, signing keys, rotation, and OS/kernel policy.
+- [docs/updates.md](docs/updates.md) — Signed release packages, signing keys, rotation, and OS/kernel policy.
 - [docs/google-drive-setup.md](docs/google-drive-setup.md) — Private Drive setup with a service account.
 - [docs/testing.md](docs/testing.md) — Test commands and methodology.
 

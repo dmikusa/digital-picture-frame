@@ -7,7 +7,8 @@ make              # C display app + Rust manager (native)
 make c            # C app only
 make rust         # Rust manager only
 make deb          # Build Debian package (requires cargo-deb)
-make update-bundle VERSION=0.2.0 SEQUENCE=7  # Build an unsigned app-update bundle
+make release-deb VERSION=0.2.0 SEQUENCE=2000  # Build an unsigned versioned release .deb
+make fetch-draft-deb  # Download a signed draft release .deb for testing
 make test         # Rust tests + C build/lint in a container
 make test-rust    # Rust tests only
 make test-c       # C build + lint in a container
@@ -36,20 +37,27 @@ make font
 
 This downloads DejaVu Sans TTF from GitHub releases and verifies its SHA256 hash. The font is embedded in the Rust binary via `include_bytes!()` at compile time. Only needed once (or when running `make clean`).
 
-## App update bundles
+## App release packages
 
-`make update-bundle VERSION=0.2.0 SEQUENCE=7` builds an unsigned app-update
-bundle at `dist/update/photo-frame-0.2.0-arm64.tar.gz` plus a `sha256sum`-format
-`.sha256` sidecar (`ARCH=` and `UPDATE_OUT=` override the defaults). The target
-depends on the normal Rust and C builds and calls
-`scripts/build-update-bundle.sh`.
+`make release-deb VERSION=0.2.0 SEQUENCE=2000` builds an unsigned release
+package at `dist/release/photo-frame-release-0.2.0-arm64.deb` plus a
+`sha256sum`-format `.deb.sha256` sidecar (`ARCH=`, `MIN_VERSION=`, and
+`RELEASE_OUT=` override the defaults). The target depends on the normal Rust and
+C builds and calls `scripts/build-release-deb.sh`. The base
+`photo-frame-manager` `.deb` is still built with `make deb` / `cargo deb`.
 
-CI builds the same bundle for the `arm64` release and uploads it to the draft
-release; the local target is for testing. Bundles are unsigned by design. Sign
-the sidecar with `scripts/sign-checksum.sh`; production releases sign it in the
-protected `release-signing` GitHub environment. A device only accepts a bundle
-signed by a key in `packaging/update-keys/*.pub` (empty in this repo until the
-owner adds theirs). See `docs/updates.md` for the full release checklist.
+`make fetch-draft-deb` requires the authenticated `gh` CLI. It finds the draft
+release (defaulting to the `Cargo.toml` version, or pass `VERSION=`/`TAG=`),
+downloads the signed arm64 release `.deb` and both sidecars into a temp
+directory, verifies the checksum, and prints the `scp` and `install` commands.
+
+CI builds the same release package for `arm64` and uploads it to the draft
+release; the local target is for testing. Release packages are unsigned by
+design. Sign the `.deb.sha256` sidecar with `scripts/sign-checksum.sh`;
+production releases sign it in the protected `release-signing` GitHub
+environment. A device only accepts a package signed by a key in
+`packaging/update-keys/*.pub` (empty in this repo until the owner adds theirs).
+See `docs/updates.md` for the full release checklist.
 
 ## Debian VM with GPU acceleration (UTM/QEMU)
 
