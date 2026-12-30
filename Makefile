@@ -26,6 +26,7 @@
 #   make rust              - build only the Rust manager (native)
 #   make deb               - build Debian package (requires cargo-deb)
 #   make release-deb       - build an unsigned versioned release .deb (VERSION= SEQUENCE=)
+#   make fetch-draft-deb   - download a signed draft release .deb for testing (VERSION= TAG= ARCH=)
 #   make test              - run all tests (Rust + C in container)
 #   make test-rust         - run Rust tests only
 #   make test-c            - run C build + lint in container (Podman/Docker)
@@ -60,8 +61,10 @@ SEQUENCE ?=
 MIN_VERSION ?=
 ARCH ?= arm64
 RELEASE_OUT ?= dist/release
+CARGO_VERSION := $(shell grep '^version' Cargo.toml | head -1 | sed 's/.*= *"//; s/".*//')
+DRAFT_TAG ?= $(if $(TAG),$(TAG),v$(if $(VERSION),$(VERSION),$(CARGO_VERSION)))
 
-.PHONY: all c rust deb release-deb test test-rust test-c build-c-container clean install run-display run-manager dev-ui setup-debian setup-cargo font
+.PHONY: all c rust deb release-deb fetch-draft-deb test test-rust test-c build-c-container clean install run-display run-manager dev-ui setup-debian setup-cargo font
 
 all: font c rust
 
@@ -94,6 +97,11 @@ release-deb: rust c
 	@test -n "$(VERSION)" || { echo "ERROR: VERSION is required, e.g. make release-deb VERSION=0.2.0 SEQUENCE=2000" >&2; exit 1; }
 	@test -n "$(SEQUENCE)" || { echo "ERROR: SEQUENCE is required, e.g. make release-deb VERSION=0.2.0 SEQUENCE=2000" >&2; exit 1; }
 	scripts/build-release-deb.sh --version "$(VERSION)" --sequence "$(SEQUENCE)" --arch "$(ARCH)" --out "$(RELEASE_OUT)" $(if $(MIN_VERSION),--min-version "$(MIN_VERSION)")
+
+# Download a signed draft release package plus checksum and signature into a
+# temp directory for testing before publishing.
+fetch-draft-deb:
+	scripts/fetch-draft-deb.sh --tag "$(DRAFT_TAG)" --arch "$(ARCH)" $(if $(DRAFT_OUT),--out "$(DRAFT_OUT)")
 
 test: test-rust test-c
 

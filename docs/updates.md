@@ -689,21 +689,35 @@ them too, which is harmless but noisy.
 
 ### 4. Verify and publish
 
-Confirm the draft has the expected assets:
+Confirm the signed draft has the expected assets:
 
 ```bash
 gh release view v0.2.0 --json assets --jq '.assets[].name'
 ```
 
 Expect both base `.deb` files, the release package, its `.deb.sha256`, and the
-`.deb.sha256.sig`. On a test device, install the HTTPS release package and then
-check status and list:
+`.deb.sha256.sig`. Draft release assets are not public, so download the signed
+release package and both sidecars on your local machine and copy them to the
+frame:
 
 ```bash
-SHA=$(awk '{print $1}' photo-frame-release-0.2.0-abc1234-arm64.deb.sha256)
-sudo photo-frame-update install \
-  https://github.com/dmikusa/digital-picture-frame/releases/download/v0.2.0/photo-frame-release-0.2.0-abc1234-arm64.deb \
-  --sha256 "$SHA"
+make fetch-draft-deb                 # uses the Cargo.toml version
+# or: make fetch-draft-deb VERSION=0.2.0
+```
+
+The target downloads `photo-frame-release-*-arm64.deb`, `.deb.sha256`, and
+`.deb.sha256.sig` from the signed draft into a new temp directory, verifies the
+checksum, and prints the `scp` and `install` commands. Pass `DRAFT_OUT=dist/draft`
+to keep them in a fixed directory. The draft must already have been signed by
+the Sign Release Checksums workflow; the target fails with a clear message if
+the signature asset is missing.
+
+Copy the three files to the frame and install them locally:
+
+```bash
+scp /tmp/photo-frame-draft.*/photo-frame-release-* admin@photo-frame:
+ssh admin@photo-frame
+sudo photo-frame-update install ~admin/photo-frame-release-0.2.0-abc1234-arm64.deb
 sudo photo-frame-update status
 sudo photo-frame-update list
 ```
@@ -718,9 +732,9 @@ Publish the draft after the signature and a test install are good:
 gh release edit v0.2.0 --draft=false
 ```
 
-Install it on the frame using the same HTTPS command with the hash from the
-published `.deb.sha256` file. Keep the previous release package on disk;
-`photo-frame-update rollback` returns to it.
+Because the tested artifact is the exact asset published, the test frame already
+has that release installed and does not need to reinstall it. Keep the previous
+release package on disk; `photo-frame-update rollback` returns to it.
 
 ### What is automated and what is not
 

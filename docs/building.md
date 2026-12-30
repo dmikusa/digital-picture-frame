@@ -8,6 +8,7 @@ make c            # C app only
 make rust         # Rust manager only
 make deb          # Build Debian package (requires cargo-deb)
 make release-deb VERSION=0.2.0 SEQUENCE=2000  # Build an unsigned versioned release .deb
+make fetch-draft-deb  # Download a signed draft release .deb for testing
 make test         # Rust tests + C build/lint in a container
 make test-rust    # Rust tests only
 make test-c       # C build + lint in a container
@@ -44,6 +45,11 @@ package at `dist/release/photo-frame-release-0.2.0-arm64.deb` plus a
 `RELEASE_OUT=` override the defaults). The target depends on the normal Rust and
 C builds and calls `scripts/build-release-deb.sh`. The base
 `photo-frame-manager` `.deb` is still built with `make deb` / `cargo deb`.
+
+`make fetch-draft-deb` requires the authenticated `gh` CLI. It finds the draft
+release (defaulting to the `Cargo.toml` version, or pass `VERSION=`/`TAG=`),
+downloads the signed arm64 release `.deb` and both sidecars into a temp
+directory, verifies the checksum, and prints the `scp` and `install` commands.
 
 CI builds the same release package for `arm64` and uploads it to the draft
 release; the local target is for testing. Release packages are unsigned by
