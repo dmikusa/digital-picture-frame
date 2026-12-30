@@ -19,7 +19,7 @@ use photo_frame_manager::import;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -92,7 +92,13 @@ fn main() {
 
     // Standalone root service for the optional HDMI-disconnect shutdown trigger.
     if args.get(1).map(String::as_str) == Some("--watch-hdmi-shutdown") {
-        if let Err(e) = photo_frame_manager::shutdown::run_hdmi_shutdown_service() {
+        let Some(config_path) = args.get(2) else {
+            eprintln!("Error: --watch-hdmi-shutdown requires <config.toml>");
+            std::process::exit(1);
+        };
+        if let Err(e) =
+            photo_frame_manager::shutdown::run_hdmi_shutdown_service(Path::new(config_path))
+        {
             eprintln!("HDMI shutdown watcher error: {e}");
             std::process::exit(1);
         }

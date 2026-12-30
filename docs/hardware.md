@@ -53,8 +53,8 @@ bundles do not install this unit or the updated manager binary's watcher mode,
 so an existing frame needs a package upgrade or reinstall once to enable it.
 
 The supported automatic trigger is **HDMI disconnect**: set
-`PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT=30` (seconds) in
-`/etc/photo-frame/display.env`. If the HDMI connector remains `disconnected`
+`shutdown_on_hdmi_disconnect_seconds = 30` in `/etc/photo-frame/config.toml`. If
+the HDMI connector remains `disconnected`
 for that many seconds, the root service queues `systemctl poweroff --no-block`.
 The service only arms after seeing the connector `connected` once, so booting
 without a display does not trigger shutdown. Reconnecting before the timeout

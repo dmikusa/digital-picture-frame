@@ -1,13 +1,12 @@
 [Unit]
 Description=Photo Frame HDMI Disconnect Shutdown
 # Watches the DRM HDMI connector status and powers off cleanly after it stays
-# disconnected. Exits immediately when the env setting is unset/0.
+# disconnected. Exits immediately when shutdown_on_hdmi_disconnect_seconds is 0.
 After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/opt/photo-frame/current/bin/photo-frame-manager --watch-hdmi-shutdown
-EnvironmentFile=-/etc/photo-frame/display.env
+ExecStart=/opt/photo-frame/current/bin/photo-frame-manager --watch-hdmi-shutdown /etc/photo-frame/config.toml
 Restart=on-failure
 User=root
 Group=root

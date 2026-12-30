@@ -14,13 +14,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Orderly shutdown support: the privileged helper and the optional
-//! HDMI-disconnect watcher.
+//! Orderly shutdown support: the optional HDMI-disconnect watcher.
 //!
-//! The manager runs as the unprivileged `photo-frame` user. It asks the
-//! packaged root helper (allowed by a sudoers rule) to queue an orderly
-//! `systemctl poweroff`, which flushes filesystems and stops services first.
+//! `photo-frame-hdmi-shutdown.service` runs this code as root, loads the
+//! manager's `config.toml`, and queues an orderly `systemctl poweroff` when the
+//! HDMI connector stays disconnected for the configured number of seconds.
 
+use crate::config::Config;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,9 +31,6 @@ use std::time::{Duration, Instant};
 
 /// Log path used by the root HDMI-disconnect watcher service.
 pub const SHUTDOWN_LOG_PATH: &str = "/tmp/photo-frame-shutdown.log";
-
-/// Environment variable enabling shutdown after HDMI stays disconnected.
-pub const HDMI_DISCONNECT_ENV: &str = "PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT";
 
 /// How often the HDMI connector status is checked.
 pub const HDMI_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -98,9 +95,9 @@ impl ShutdownController {
     }
 }
 
-/// Parse a positive number of seconds from a config/env value.
-pub fn parse_hdmi_disconnect_delay(value: &str) -> Option<Duration> {
-    let seconds = value.trim().parse::<u64>().ok()?;
+/// Convert the configured shutdown delay in seconds to a duration.
+/// Zero disables the watcher.
+pub fn hdmi_disconnect_delay(seconds: u64) -> Option<Duration> {
     if seconds == 0 {
         None
     } else {
@@ -108,11 +105,16 @@ pub fn parse_hdmi_disconnect_delay(value: &str) -> Option<Duration> {
     }
 }
 
-/// Read the optional HDMI-disconnect shutdown delay from the environment.
-pub fn hdmi_shutdown_delay_from_env() -> Option<Duration> {
-    std::env::var(HDMI_DISCONNECT_ENV)
-        .ok()
-        .and_then(|value| parse_hdmi_disconnect_delay(&value))
+fn load_hdmi_shutdown_delay(config_path: &Path) -> io::Result<Option<Duration>> {
+    let config = Config::from_file(config_path).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to load {}: {}", config_path.display(), e),
+        )
+    })?;
+    Ok(hdmi_disconnect_delay(
+        config.shutdown_on_hdmi_disconnect_seconds,
+    ))
 }
 
 /// Find a DRM HDMI connector status file, preferring the connected one.
@@ -141,12 +143,13 @@ pub fn find_hdmi_status_path() -> Option<PathBuf> {
     fallback
 }
 
-/// Run the standalone root watcher service (`--watch-hdmi-shutdown`).
-pub fn run_hdmi_shutdown_service() -> io::Result<()> {
+/// Run the standalone root watcher service
+/// (`--watch-hdmi-shutdown <config.toml>`).
+pub fn run_hdmi_shutdown_service(config_path: &Path) -> io::Result<()> {
     let _ = crate::logger::TmpfsLogger::init(PathBuf::from(SHUTDOWN_LOG_PATH), 262_144, 2);
 
-    let Some(delay) = hdmi_shutdown_delay_from_env() else {
-        log::info!("{HDMI_DISCONNECT_ENV} is unset or 0; HDMI shutdown watcher disabled");
+    let Some(delay) = load_hdmi_shutdown_delay(config_path)? else {
+        log::info!("shutdown_on_hdmi_disconnect_seconds is 0; HDMI shutdown watcher disabled");
         return Ok(());
     };
     let status_path =
@@ -247,18 +250,32 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn test_parse_hdmi_disconnect_delay() {
+    fn test_hdmi_disconnect_delay() {
+        assert_eq!(hdmi_disconnect_delay(30), Some(Duration::from_secs(30)));
+        assert_eq!(hdmi_disconnect_delay(5), Some(Duration::from_secs(5)));
+        assert_eq!(hdmi_disconnect_delay(0), None);
+    }
+
+    #[test]
+    fn test_load_hdmi_shutdown_delay_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let base = format!(
+            "photos_dir = \"{}\"\ndisplay_socket_path = \"/tmp/sock\"\nnative_resolution = \"1920x1080\"\n",
+            dir.path().display()
+        );
+        std::fs::write(&config_path, &base).unwrap();
+        assert_eq!(load_hdmi_shutdown_delay(&config_path).unwrap(), None);
+
+        std::fs::write(
+            &config_path,
+            format!("{base}shutdown_on_hdmi_disconnect_seconds = 30\n"),
+        )
+        .unwrap();
         assert_eq!(
-            parse_hdmi_disconnect_delay("30"),
+            load_hdmi_shutdown_delay(&config_path).unwrap(),
             Some(Duration::from_secs(30))
         );
-        assert_eq!(
-            parse_hdmi_disconnect_delay(" 5 "),
-            Some(Duration::from_secs(5))
-        );
-        assert_eq!(parse_hdmi_disconnect_delay("0"), None);
-        assert_eq!(parse_hdmi_disconnect_delay("abc"), None);
-        assert_eq!(parse_hdmi_disconnect_delay(""), None);
     }
 
     #[test]

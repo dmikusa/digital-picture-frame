@@ -2,7 +2,7 @@
 
 ## Manager config (`config.toml`)
 
-The manager reads `config.toml` at startup. All paths are resolved to absolute paths.
+The manager and the root HDMI shutdown service read `config.toml` at startup. All paths are resolved to absolute paths.
 
 ```toml
 # Required: directory where photos are stored and imported.
@@ -51,6 +51,12 @@ log_max_size = 262144
 # When the current log exceeds log_max_size, it is rotated and older files are purged.
 # Default: 2
 log_max_files = 2
+
+# Optional: shut down cleanly if the HDMI connector stays disconnected for
+# this many seconds. 0 disables it. Only arms after a display has been
+# connected once, so booting without HDMI is safe.
+# Default: 0
+# shutdown_on_hdmi_disconnect_seconds = 30
 ```
 
 ### Config field reference
@@ -65,6 +71,7 @@ log_max_files = 2
 | `batch_delete_size` | No | `20` | Any positive integer (> 0) |
 | `log_max_size` | No | `262144` | Any positive integer (bytes) |
 | `log_max_files` | No | `2` | Any positive integer (>= 1) |
+| `shutdown_on_hdmi_disconnect_seconds` | No | `0` | Any non-negative integer seconds; `0` disables |
 
 ## Remote photo sources
 
@@ -310,8 +317,8 @@ endpoint requires the config-mode basic-auth password.
 
 The Debian package installs a small root service,
 `photo-frame-hdmi-shutdown.service`, which watches the DRM HDMI connector
-status. Setting `PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` in
-`/etc/photo-frame/display.env` (for example `30` seconds) makes it queue
+status. Setting `shutdown_on_hdmi_disconnect_seconds` in
+`/etc/photo-frame/config.toml` (for example `30` seconds) makes it queue
 `systemctl poweroff --no-block` after the connector stays disconnected for that
 long. The service is root-only so the unprivileged manager needs no sudoers
 rule or privileged helper. It and the updated `photo-frame-manager` binary are
@@ -325,9 +332,7 @@ asserted, so it will not trigger the disconnect timeout. See
 
 ## Display app environment variables
 
-The C display app reads these environment variables at startup. The root
-`photo-frame-hdmi-shutdown.service` also reads
-`PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` from the same file. The two socket
+The C display app reads these environment variables at startup. The two socket
 paths are shared with the manager and must match the corresponding
 `config.toml` values; the fade/skip settings are display-only.
 
@@ -336,7 +341,6 @@ paths are shared with the manager and must match the corresponding
 | `PHOTO_FRAME_FADE_DURATION` | `1.5` | Fade duration between photos in seconds. `0` = instant cut (no fade). | Any non-negative float (e.g., `0`, `1.5`, `3`) |
 | `PHOTO_FRAME_SKIP_FRAMES` | `0` | Skip frames during fade to reduce CPU load. `0` = render every frame, `1` = render every 2nd frame, etc. | Any non-negative integer |
 | `PHOTO_FRAME_SCREEN_ASPECT` | unset | Physical panel aspect ratio (`width / height`). Set this when the display scaler accepts a different aspect mode than the panel (for example, a 3:2 panel driven at 1920x1080 needs `1.5`) so photos render at their true shape after scaling. | Positive float less than 100 |
-| `PHOTO_FRAME_SHUTDOWN_ON_HDMI_DISCONNECT` | unset | Read by the root HDMI shutdown service. Cleanly powers off the Pi if the HDMI connector stays disconnected for this many seconds. Only arms after a display has been connected once, so booting headless is safe. `0` or unset disables. | Positive integer seconds |
 | `DISPLAY_SOCKET_PATH` | `/run/photo-frame/photo-frame.sock` | Socket to listen on for image paths (`IMG`). Must match `display_socket_path`. | Any valid absolute path |
 | `CONTROL_SOCKET_PATH` | `/run/photo-frame/control.sock` | Socket to listen on for control commands (`CLR`/`SHOW`/`RESUME`). Must match `control_socket_path`. | Any valid absolute path |
 

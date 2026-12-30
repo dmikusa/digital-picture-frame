@@ -77,6 +77,7 @@ fn base_config(photos_dir: &std::path::Path) -> Config {
         batch_delete_size: 10,
         log_max_size: 2048,
         log_max_files: 3,
+        shutdown_on_hdmi_disconnect_seconds: 0,
         remote_sources: Vec::new(),
     }
 }
