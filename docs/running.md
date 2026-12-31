@@ -67,6 +67,68 @@ The file is removed when config mode exits: after **Finish**, on USB removal, on
 the 10-minute idle timeout, and on shutdown. See
 [config.md](config.md#setup-fallback-file).
 
+## Debug/troubleshooting CLI
+
+These commands are for debugging and troubleshooting from an SSH session. They
+use the existing `photo-frame-update` binary and do not require a new install
+step or update state.
+
+### Toggle config mode
+
+```bash
+sudo photo-frame-update config-mode toggle
+```
+
+This reads the manager PID from `/tmp/photo-frame.lock` and sends `SIGUSR1`.
+From slideshow, importing, or first-sync states the manager enters config mode
+(admin server, setup QR screen, fallback credentials file). From config mode or
+a pending config-mode retry it leaves without saving staged changes and resumes
+the slideshow where appropriate. An empty frame still has nothing else to
+display, so it stays in config mode. The request and outcome are logged to
+`/tmp/photo-frame.log`.
+
+The caller must be able to signal the manager (root or the service user). A
+missing or stale PID lock, or a permission failure, is reported as a clear
+error.
+
+### Manage remote sources
+
+```bash
+photo-frame-update sources list [--config PATH]
+photo-frame-update sources show <name> [--show-secrets] [--config PATH]
+photo-frame-update sources add <name> <type> [--param KEY=VALUE]... [--interval SECONDS] [--config PATH]
+photo-frame-update sources update <name> [--type TYPE] [--param KEY=VALUE]... [--remove-param KEY]... [--interval SECONDS] [--config PATH]
+photo-frame-update sources delete <name> [--keep-photos] [--config PATH]
+```
+
+`--config` defaults to `/etc/photo-frame/config.toml`. These commands edit the
+config file directly and atomically, preserving unrelated settings (sockets,
+resolution, `shutdown_on_hdmi_disconnect_seconds`, etc.) and the existing file
+owner/group and mode `0600`. That means running them with `sudo` does not leave
+the config root-owned or unreadable by the `photo-frame` service user. They need
+no update state and no root when the caller can already read and write the
+config file. The manager's remote sync scheduler watches `config.toml`, so
+changes are picked up without a restart.
+
+- `list` prints each source's name, type, interval, and last refresh time.
+- `show` prints the source details and parameters. Sensitive values are
+  redacted as `***` by default; `--show-secrets` prints them. The redaction list
+  matches the admin API.
+- `add` and `update` reuse the admin UI validation rules (unique non-empty
+  names, reserved `usb`, interval > 0, Dropbox/Google Drive/Google Photos
+  credential rules). `update` merges `--param` changes into existing params,
+  supports removing params with `--remove-param`, and only changes the fields
+  you pass.
+- `delete` removes the source from `config.toml` and, matching **Finish** in the
+  admin UI, deletes that source's locally stored photos and index rows. Use
+  `--keep-photos` to leave them. The built-in `usb` source cannot be deleted.
+
+"Last refreshed" is the last attempt time from `<photos_dir>/sync-status.json`,
+falling back to `last_sync` when no attempt timestamp exists, formatted in UTC.
+If the last attempt failed, the error is shown too; if there is no status yet,
+it shows `Never`. The same value is shown on the admin UI Sources and Dashboard
+pages.
+
 ## Display app log
 
 The display app writes diagnostics to `/tmp/photo-frame-display.log` rather

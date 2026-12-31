@@ -23,18 +23,19 @@
 {% if sources.is_empty() %}
 <p class="muted">No remote sources configured.</p>
 {% endif %}
-{% for source in sources %}
+{% for row in sources %}
 <div class="card">
     <div class="row">
         <div>
-            <h2>{{ source.name }}</h2>
-            <p class="muted">Type: {{ source.source_type }}</p>
+            <h2>{{ row.source.name }}</h2>
+            <p class="muted">Type: {{ row.source.source_type }}</p>
+            <p class="muted">Last refreshed: {{ row.last_refresh }}</p>
         </div>
         <div style="display:flex;gap:8px">
-            <form method="post" action="/api/sources/{{ source.name|urlencode_strict }}/sync" style="margin:0">
+            <form method="post" action="/api/sources/{{ row.source.name|urlencode_strict }}/sync" style="margin:0">
                 <button>Sync</button>
             </form>
-            <form method="post" action="/api/sources/{{ source.name|urlencode_strict }}" style="margin:0">
+            <form method="post" action="/api/sources/{{ row.source.name|urlencode_strict }}" style="margin:0">
                 <button class="danger">Delete</button>
             </form>
         </div>

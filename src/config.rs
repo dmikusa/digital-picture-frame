@@ -93,16 +93,24 @@ fn default_log_max_files() -> usize {
 
 impl Config {
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
-        let contents = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read config file: {}", e))?;
-        let mut config: Config =
-            toml::from_str(&contents).map_err(|e| format!("Failed to parse config file: {}", e))?;
+        let mut config = Self::from_file_unmodified(path)?;
         config.validate()?;
         config.photos_dir = config
             .photos_dir
             .canonicalize()
             .map_err(|e| format!("Failed to resolve photos_dir: {}", e))?;
         Ok(config)
+    }
+
+    /// Read and parse `path` without validating or canonicalizing paths.
+    ///
+    /// Offline debug CLI commands use this so unrelated settings (including a
+    /// non-canonical `photos_dir`) round-trip unchanged when they rewrite the
+    /// file.
+    pub fn from_file_unmodified(path: &std::path::Path) -> Result<Self, String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read config file: {}", e))?;
+        toml::from_str(&contents).map_err(|e| format!("Failed to parse config file: {}", e))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -167,6 +175,12 @@ impl Config {
 /// The temporary file is created in the same directory so the final rename is
 /// atomic. It is created with mode 0600 (config may contain credentials) and
 /// removed if any step fails, leaving the original file untouched.
+///
+/// When `path` already exists its owner and group are preserved across the
+/// rename. This matters when a root-run tool (for example `sudo
+/// photo-frame-update sources ...`) rewrites a config owned by the
+/// `photo-frame` service user: a plain rename would leave it root-owned and
+/// unreadable by the manager.
 pub fn save_config_atomic(path: &Path, config: &Config) -> io::Result<()> {
     let toml_str = toml::to_string_pretty(config).map_err(io::Error::other)?;
 
@@ -182,14 +196,61 @@ pub fn save_config_atomic(path: &Path, config: &Config) -> io::Result<()> {
         std::process::id()
     ));
 
-    let result =
-        write_private_file(&tmp_path, &toml_str).and_then(|()| std::fs::rename(&tmp_path, path));
+    #[cfg(unix)]
+    let owner = existing_owner(path)?;
+
+    let result = write_private_file(&tmp_path, &toml_str)
+        .and_then(|()| {
+            #[cfg(unix)]
+            if let Some((uid, gid)) = owner {
+                preserve_owner(&tmp_path, uid, gid)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| std::fs::rename(&tmp_path, path));
 
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
 
     result
+}
+
+/// Owner and group of an existing config file, or `None` if it does not exist.
+#[cfg(unix)]
+fn existing_owner(path: &Path) -> io::Result<Option<(u32, u32)>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.uid(), metadata.gid()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Give `path` the same owner and group as the config file it will replace.
+///
+/// Running as root can chown to the service user. A non-root caller can only
+/// keep ownership when the temporary file is already owned the same way, or
+/// when the group change is permitted; otherwise the save fails and the original
+/// file is left untouched instead of silently changing ownership.
+#[cfg(unix)]
+fn preserve_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let current = std::fs::metadata(path)?;
+    if current.uid() == uid && current.gid() == gid {
+        return Ok(());
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Write `contents` to `path`, creating it with mode 0600.
@@ -379,6 +440,22 @@ access_token = "token"
     }
 
     #[test]
+    fn from_file_unmodified_preserves_paths_without_validation() {
+        let mut tmpfile = tempfile::NamedTempFile::new().unwrap();
+        let toml_str = r#"
+photos_dir = "relative/photos"
+socket_path = "/tmp/sock"
+native_resolution = "1024x768"
+shutdown_on_hdmi_disconnect_seconds = 45
+"#;
+        tmpfile.write_all(toml_str.as_bytes()).unwrap();
+        let config = Config::from_file_unmodified(tmpfile.path()).unwrap();
+        assert_eq!(config.photos_dir, PathBuf::from("relative/photos"));
+        assert_eq!(config.display_socket_path, PathBuf::from("/tmp/sock"));
+        assert_eq!(config.shutdown_on_hdmi_disconnect_seconds, 45);
+    }
+
+    #[test]
     fn test_from_file() {
         let mut tmpfile = tempfile::NamedTempFile::new().unwrap();
         let toml_str = r#"
@@ -436,6 +513,49 @@ native_resolution = "1024x768"
         assert!(names
             .iter()
             .all(|name| !name.to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_atomic_preserves_existing_owner_and_private_mode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let photos_dir = dir.path().join("photos");
+        std::fs::create_dir(&photos_dir).unwrap();
+
+        // Seed a config file (mode 0600 by default) and, when running as root,
+        // give it a different owner to exercise the sudo path.
+        std::fs::write(&path, "old = true").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let expected_uid = if unsafe { libc::geteuid() } == 0 {
+            let uid = 65_534u32;
+            let gid = 65_534u32;
+            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::chown(c_path.as_ptr(), uid, gid) }, 0);
+            uid
+        } else {
+            std::fs::metadata(&path).unwrap().uid()
+        };
+        let expected_gid = if unsafe { libc::geteuid() } == 0 {
+            65_534u32
+        } else {
+            std::fs::metadata(&path).unwrap().gid()
+        };
+
+        let config = sample_config(photos_dir);
+        save_config_atomic(&path, &config).unwrap();
+
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.uid(), expected_uid, "owner must be preserved");
+        assert_eq!(meta.gid(), expected_gid, "group must be preserved");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let loaded = Config::from_file_unmodified(&path).unwrap();
+        assert_eq!(loaded.native_resolution, "1024x768");
     }
 
     #[cfg(unix)]
